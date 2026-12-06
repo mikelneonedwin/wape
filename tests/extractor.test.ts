@@ -1948,28 +1948,19 @@ describe("Group and Community Extractor", () => {
     };
 
     // Match by JID
-    expect(
-      isGroupInRoom(
-        { jid: "120363011111111111@g.us", subject: "Any Subject" },
-        sampleRoom,
-      ),
-    ).toBe(true);
+    expect(isGroupInRoom({ jid: "120363011111111111@g.us" }, sampleRoom)).toBe(
+      true,
+    );
 
     // Same subject but different JID must not match (prevents false room attribution)
-    expect(
-      isGroupInRoom(
-        { jid: "120363099999999999@g.us", subject: "Lekki Landlords" },
-        sampleRoom,
-      ),
-    ).toBe(false);
+    expect(isGroupInRoom({ jid: "120363099999999999@g.us" }, sampleRoom)).toBe(
+      false,
+    );
 
     // No match
-    expect(
-      isGroupInRoom(
-        { jid: "120363088888888888@g.us", subject: "Unrelated Group" },
-        sampleRoom,
-      ),
-    ).toBe(false);
+    expect(isGroupInRoom({ jid: "120363088888888888@g.us" }, sampleRoom)).toBe(
+      false,
+    );
   });
 });
 

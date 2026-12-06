@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { input, select } from "@inquirer/prompts";
 import { Command } from "commander";
@@ -80,6 +80,7 @@ import {
   getRooms,
   getSavedLinks,
   getSavedLinksFile,
+  getLastAdhocScanFile,
   getWapeConfigFile,
   isGroupInRoom,
   normalizeListName,
@@ -97,6 +98,11 @@ import {
   type Room,
 } from "../services/wape-store";
 import { runWapeSync, type SyncReceivedCounts } from "../services/sync";
+
+const collectRepeatable = (
+  value: string,
+  previous: string[] = [],
+): string[] => [...previous, value];
 
 const program = new Command();
 
@@ -493,9 +499,21 @@ async function executeGroupExport(
     );
     const { uniqueNigerianNumbers: uniqueExtracts } =
       await extractNigerianNumbersWithGroupMapping(db, targetGroupJids);
-    for (const phone of Array.from(uniqueExtracts).sort()) {
+    const sorted = Array.from(uniqueExtracts).sort();
+    const adhocFile = getLastAdhocScanFile();
+    writeFileSync(
+      adhocFile,
+      sorted.join("\n") + (sorted.length > 0 ? "\n" : ""),
+      "utf-8",
+    );
+    for (const phone of sorted) {
       console.log(phone);
     }
+    console.error(
+      pc.dim(
+        `\nSaved ${sorted.length.toLocaleString()} contact(s) to ${adhocFile}`,
+      ),
+    );
     return;
   }
 
@@ -558,6 +576,12 @@ async function executeGroupExport(
   );
   const { uniqueNigerianNumbers: uniqueExtracts, groupPhonesMap } =
     await extractNigerianNumbersWithGroupMapping(db, targetGroupJids);
+  const sortedExtracts = Array.from(uniqueExtracts).sort();
+  writeFileSync(
+    getLastAdhocScanFile(),
+    sortedExtracts.join("\n") + (sortedExtracts.length > 0 ? "\n" : ""),
+    "utf-8",
+  );
 
   const mergeResult = mergeContactsIntoFile(targetListName, uniqueExtracts);
 
@@ -824,6 +848,7 @@ program
   .option("--main", "Force output to global main list")
   .option("--lock", "Force output to global lock list")
   .option("--include-ignored", "Include ignored groups in ad-hoc selection")
+  .option("--adhoc", "Skip room selection and pick groups directly")
   .option(
     "--stdout",
     "Print extracted contacts to stdout without saving to any list or recording provenance",
@@ -840,6 +865,7 @@ program
         main?: boolean;
         lock?: boolean;
         includeIgnored?: boolean;
+        adhoc?: boolean;
         stdout?: boolean;
       },
     ) => {
@@ -870,7 +896,7 @@ program
         const rooms = getRooms();
         let roomToScan: Room | null = null;
 
-        if (target) {
+        if (target && !options?.adhoc) {
           roomToScan = getRoomById(target);
           if (!roomToScan) {
             console.error(
@@ -880,13 +906,8 @@ program
             );
             process.exit(1);
           }
-        } else if (options?.stdout && !process.stdout.isTTY) {
-          console.error(
-            pc.red(
-              "\n❌ Error: --stdout requires a room target when running non-interactively.\n",
-            ),
-          );
-          process.exit(1);
+        } else if (options?.adhoc) {
+          roomToScan = null;
         } else if (rooms.length > 0) {
           const scanMode = await select<"room" | "adhoc">({
             message: "Choose scan method:",
@@ -928,14 +949,6 @@ program
             stdout: options?.stdout,
           });
         } else {
-          if (options?.stdout && !process.stdout.isTTY) {
-            console.error(
-              pc.red(
-                "\n❌ Error: --stdout requires a room target when running non-interactively.\n",
-              ),
-            );
-            process.exit(1);
-          }
           const ignoredJids = getIgnoredJidSet();
           const availableGroups = options?.includeIgnored
             ? groups
@@ -1031,6 +1044,10 @@ oneoffCmd
   )
   .option("--main", "Force output to global main list")
   .option("--lock", "Force output to global lock list")
+  .option(
+    "--stdout",
+    "Print extracted contacts to stdout without saving to any list or recording provenance",
+  )
   .action(
     async (
       target?: string,
@@ -1041,15 +1058,13 @@ oneoffCmd
         targetList?: string;
         main?: boolean;
         lock?: boolean;
+        stdout?: boolean;
       },
     ) => {
       try {
-        console.log(
-          pc.cyan("\n📱 wape - One-Off WhatsApp Backup Contact Scanner\n"),
-        );
-        console.log(
-          pc.dim("Decrypting / preparing one-off SQLite database..."),
-        );
+        const out = options?.stdout ? console.error : console.log;
+        out(pc.cyan("\n📱 wape - One-Off WhatsApp Backup Contact Scanner\n"));
+        out(pc.dim("Decrypting / preparing one-off SQLite database..."));
         const { db, groups } = await loadDbAndGroups(
           options?.backup,
           options?.key,
@@ -1104,6 +1119,7 @@ oneoffCmd
             scanType: "oneoff",
             sourceLabel: backupLabel.trim(),
             ownerPhone: detectedOwner,
+            stdout: options?.stdout,
           });
         } else {
           const targetJids = await searchCheckbox({
@@ -1129,6 +1145,7 @@ oneoffCmd
             sourceLabel: backupLabel.trim(),
             ownerPhone: detectedOwner,
             allGroups: groups,
+            stdout: options?.stdout,
           });
         }
       } catch (error) {
@@ -1492,13 +1509,13 @@ oneoffChatsCmd
   .option(
     "--target <target>",
     "Chat target to include in a transcript export (repeatable)",
-    (value: string, previous: string[] = []) => [...previous, value],
+    collectRepeatable,
     [] as string[],
   )
   .option(
     "--label <label>",
     "Label for the matching --target in transcript mode (repeatable)",
-    (value: string, previous: string[] = []) => [...previous, value],
+    collectRepeatable,
     [] as string[],
   )
   .action(handleChatExport);
@@ -1571,13 +1588,13 @@ oneoffCmd
   .option(
     "--target <target>",
     "Chat target to include in a transcript export (repeatable)",
-    (value: string, previous: string[] = []) => [...previous, value],
+    collectRepeatable,
     [] as string[],
   )
   .option(
     "--label <label>",
     "Label for the matching --target in transcript mode (repeatable)",
-    (value: string, previous: string[] = []) => [...previous, value],
+    collectRepeatable,
     [] as string[],
   )
   .action(handleChatExport);
@@ -1649,7 +1666,6 @@ function handleOneoffGroupSearch(
 
   const allRooms = getRooms();
   const roomByJid = new Map<string, string[]>();
-  const subjectsToRooms = new Map<string, string[]>();
 
   for (const room of allRooms) {
     const rName = room.id;
@@ -1666,13 +1682,6 @@ function handleOneoffGroupSearch(
         if (!l1.includes(rName)) l1.push(rName);
         roomByJid.set(gUs, l1);
       }
-    }
-
-    for (const name of room.groupNames ?? []) {
-      const lower = name.trim().toLowerCase();
-      const list = subjectsToRooms.get(lower) ?? [];
-      if (!list.includes(rName)) list.push(rName);
-      subjectsToRooms.set(lower, list);
     }
   }
 
@@ -1705,13 +1714,7 @@ function handleOneoffGroupSearch(
     const sourceInfo = ` ${pc.magenta(`(One-off: ${labelsStr}${ownerStr})`)}`;
 
     const jidKey = row.jid.toLowerCase();
-    let matchedRooms = roomByJid.get(jidKey);
-    if (!matchedRooms || matchedRooms.length === 0) {
-      const sMatch = subjectsToRooms.get(row.subject.trim().toLowerCase());
-      if (sMatch && sMatch.length === 1) {
-        matchedRooms = sMatch;
-      }
-    }
+    const matchedRooms = roomByJid.get(jidKey);
 
     const roomInfo =
       matchedRooms && matchedRooms.length > 0
@@ -2451,7 +2454,7 @@ async function executeCompare({
           console.log(`  ${pc.cyan(`Room '${room.id}':`)}`);
           const roomGroups =
             provenance?.groups.filter((group) => {
-              const inRoom = isGroupInRoom(group, room, targetRooms);
+              const inRoom = isGroupInRoom(group, room);
               if (inRoom) matchedGroups.add(group.jid);
               return inRoom;
             }) ?? [];
@@ -4256,13 +4259,13 @@ chatsCmd
   .option(
     "--target <target>",
     "Chat target to include in a transcript export (repeatable)",
-    (value: string, previous: string[] = []) => [...previous, value],
+    collectRepeatable,
     [] as string[],
   )
   .option(
     "--label <label>",
     "Label for the matching --target in transcript mode (repeatable)",
-    (value: string, previous: string[] = []) => [...previous, value],
+    collectRepeatable,
     [] as string[],
   )
   .option(
@@ -4347,14 +4350,43 @@ const sourceCmd = program
     "Filter to contacts whose identified groups include a case-insensitive match for <query>",
   )
   .option("-r, --room <roomId>", "Only print groups from the specified room ID")
+  .option(
+    "--adhoc",
+    "Read contacts from the last ad-hoc scan saved by 'wape scan --adhoc --stdout'",
+  )
   .option("-c, --copy", "Copy the matched contacts to the clipboard")
   .action(
     async (
       numbers?: string[],
-      options?: { group?: string; room?: string; copy?: boolean },
+      options?: {
+        group?: string;
+        room?: string;
+        copy?: boolean;
+        adhoc?: boolean;
+      },
     ) => {
       let inputs = numbers ? [...numbers] : [];
       let fromStdin = false;
+
+      if (options?.adhoc && inputs.length === 0) {
+        const adhocFile = getLastAdhocScanFile();
+        if (!existsSync(adhocFile)) {
+          console.error(
+            pc.red(
+              `\n❌ Error: No saved ad-hoc scan found at ${adhocFile}. Run 'wape scan --adhoc --stdout' first.\n`,
+            ),
+          );
+          process.exit(1);
+        }
+        const adhocData = readFileSync(adhocFile, "utf-8");
+        try {
+          unlinkSync(adhocFile);
+        } catch {
+          // Best effort: temp pickup file may already be gone.
+        }
+        inputs = extractNigerianPhoneNumbersFromText(adhocData);
+        fromStdin = true;
+      }
 
       if (inputs.length === 0 && !process.stdin.isTTY) {
         try {

@@ -112,7 +112,7 @@ export async function resolveBackupCredentials(options?: {
 
     if (discoveredList.length === 1 && discoveredList[0]) {
       const discovered = discoveredList[0];
-      console.log(
+      console.error(
         pc.cyan(
           `🔎 Discovered WhatsApp backup file at: ${pc.bold(discovered)}`,
         ),
@@ -128,7 +128,7 @@ export async function resolveBackupCredentials(options?: {
           : stats.mtimeMs,
       ).toLocaleString();
 
-      console.log(
+      console.error(
         pc.cyan(
           `🔎 Discovered ${discoveredList.length} WhatsApp backup files. Automatically selected newest (landed ${fileDate}):\n   ${pc.bold(newest)} ${pc.dim(`(${sizeMb} MB)`)}\n`,
         ),
@@ -177,7 +177,7 @@ export async function ensureDecryptedDatabase(options?: {
   let key = backupKey;
 
   if (!key) {
-    console.log(
+    console.error(
       pc.yellow(
         `\n🔑 WhatsApp backup decryption key is required for:\n${pc.bold(backupPath)}\n`,
       ),
@@ -197,7 +197,7 @@ export async function ensureDecryptedDatabase(options?: {
     key = key.trim();
     if (options?.saveKeyToConfig !== false) {
       saveAppConfig({ key });
-      console.log(
+      console.error(
         pc.green(`✅ Decryption key saved to ${getWapeConfigFile()}\n`),
       );
     }

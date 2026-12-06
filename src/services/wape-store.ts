@@ -7,7 +7,7 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { normalizeNigerianPhoneNumber } from "./phone";
 import { parseDateRange, type ExportFilterOptions } from "./chat-exporter";
@@ -106,6 +106,10 @@ export function getIgnoredGroupsConfigFile(): string {
 
 export function getComparisonsFile(): string {
   return join(getWapeDir(), "comparisons.json");
+}
+
+export function getLastAdhocScanFile(): string {
+  return join(tmpdir(), "wape-last-adhoc-scan.txt");
 }
 
 export function getAppConfig(): AppConfig {
@@ -1328,16 +1332,27 @@ export function getContactProvenance(phone: string): ContactProvenance | null {
 
   const uniqueGroups = Array.from(groupsMap.values());
 
-  // Match rooms for each group using the same rules as room membership checks.
+  // Match rooms for each group using stable group IDs.
   const allRooms = getRooms();
-  for (const group of uniqueGroups) {
-    const matched: string[] = [];
-    for (const room of allRooms) {
-      if (isGroupInRoom(group, room, allRooms)) {
-        matched.push(room.id);
+  const roomIdsByGroupKey = new Map<string, Set<string>>();
+  for (const room of allRooms) {
+    for (const rawId of room.groupIds ?? room.groupJidRowIds ?? []) {
+      for (const key of roomGroupIdKeys(rawId)) {
+        let roomIds = roomIdsByGroupKey.get(key);
+        if (!roomIds) {
+          roomIds = new Set<string>();
+          roomIdsByGroupKey.set(key, roomIds);
+        }
+        roomIds.add(room.id);
       }
     }
-    group.rooms = matched;
+  }
+
+  for (const group of uniqueGroups) {
+    const matches = roomIdsByGroupKey.get(group.jid.toLowerCase());
+    group.rooms = matches
+      ? Array.from(matches).sort((a, b) => a.localeCompare(b))
+      : [];
   }
 
   // 2. Fetch rooms (list membership and verified group-room links)
@@ -1454,46 +1469,18 @@ export function getRoomById(id: string): Room | null {
   );
 }
 
-export function isGroupInRoom(
-  group: { jid: string; subject: string },
-  room: Room,
-  _allRooms?: Room[],
-) {
-  const groupJid = group.jid.toLowerCase();
-
-  const idMatch = (room.groupIds ?? room.groupJidRowIds ?? []).some((rawId) => {
-    const idString = String(rawId).toLowerCase();
-    return (
-      idString === groupJid ||
-      `${idString}@g.us` === groupJid ||
-      groupJid === `${idString}@s.whatsapp.net`
-    );
-  });
-  if (idMatch) return true;
-
-  try {
-    const db = getWapeDb();
-    const row = db
-      .query(
-        `SELECT 1
-         FROM room_groups rg
-         WHERE rg.room_id = ?
-           AND (
-             lower(rg.group_id) = lower(?)
-             OR (instr(lower(rg.group_id), '@') = 0 AND (
-               lower(rg.group_id) || '@g.us' = lower(?)
-               OR lower(rg.group_id) || '@s.whatsapp.net' = lower(?)
-             ))
-           )
-         LIMIT 1`,
-      )
-      .get(room.id, group.jid, group.jid, group.jid);
-    if (row) return true;
-  } catch {
-    // Database fallback
+function roomGroupIdKeys(rawId: string | number): string[] {
+  const idString = String(rawId).toLowerCase();
+  if (idString.includes("@")) {
+    return [idString];
   }
+  return [idString, `${idString}@g.us`, `${idString}@s.whatsapp.net`];
+}
 
-  return false;
+export function isGroupInRoom(group: { jid: string }, room: Room) {
+  const groupJid = group.jid.toLowerCase();
+  const ids = room.groupIds ?? room.groupJidRowIds ?? [];
+  return ids.some((rawId) => roomGroupIdKeys(rawId).includes(groupJid));
 }
 
 export function saveRoom(room: Room): void {
