@@ -80,7 +80,7 @@ export function getLinkMatchingRoomNames(
         subject: source.subject ?? "",
       };
       for (const room of allRooms) {
-        if (isGroupInRoom(groupItem, room, allRooms)) {
+        if (isGroupInRoom(groupItem, room)) {
           matchingRoomNames.add(room.id);
         }
       }
