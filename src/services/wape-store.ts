@@ -14,7 +14,6 @@ import { parseDateRange, type ExportFilterOptions } from "./chat-exporter";
 
 export interface Room {
   id: string;
-  name?: string;
   groupIds?: (string | number)[];
   groupJidRowIds?: (string | number)[];
   groupNames: string[];
@@ -461,7 +460,6 @@ function migrateLegacyDataToSqlite(db: Database): void {
     // 2. Migrate rooms.json
     interface LegacyRoomJson {
       id?: string;
-      name?: string;
       targetList?: string;
       createdAt?: number;
       updatedAt?: number;
@@ -482,7 +480,7 @@ function migrateLegacyDataToSqlite(db: Database): void {
             `INSERT OR REPLACE INTO rooms (id, name, target_list, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
             [
               roomId,
-              r.name ?? null,
+              null,
               r.targetList ?? `${roomId}.txt`,
               r.createdAt ?? now,
               r.updatedAt ?? now,
@@ -1330,71 +1328,36 @@ export function getContactProvenance(phone: string): ContactProvenance | null {
 
   const uniqueGroups = Array.from(groupsMap.values());
 
-  // Match rooms for each group with in-memory set index
+  // Match rooms for each group using the same rules as room membership checks.
   const allRooms = getRooms();
-  const roomIndex = new Map<
-    string,
-    { id: string; name: string | null | undefined; lookup: Set<string> }
-  >();
-  for (const r of allRooms) {
-    const lookup = new Set<string>();
-    for (const rawId of r.groupIds ?? r.groupJidRowIds ?? []) {
-      const s = String(rawId).toLowerCase();
-      lookup.add(s);
-      if (!s.includes("@")) {
-        lookup.add(`${s}@g.us`);
-        lookup.add(`${s}@s.whatsapp.net`);
-      }
-    }
-    for (const name of r.groupNames ?? []) {
-      lookup.add(name.trim().toLowerCase());
-    }
-    roomIndex.set(r.id, { id: r.id, name: r.name, lookup });
-  }
-
   for (const group of uniqueGroups) {
-    const groupJid = group.jid.toLowerCase();
-    const groupSub = group.subject.trim().toLowerCase();
     const matched: string[] = [];
-
-    for (const r of allRooms) {
-      const entry = roomIndex.get(r.id);
-      if (entry && (entry.lookup.has(groupJid) || entry.lookup.has(groupSub))) {
-        matched.push(r.name && r.name !== r.id ? `${r.id} (${r.name})` : r.id);
+    for (const room of allRooms) {
+      if (isGroupInRoom(group, room, allRooms)) {
+        matched.push(room.id);
       }
     }
     group.rooms = matched;
   }
 
-  // 2. Fetch rooms
+  // 2. Fetch rooms (list membership and verified group-room links)
   interface RoomRow {
     id: string;
-    name: string | null;
   }
   const roomRows = db
     .query(
-      `SELECT DISTINCT r.id, r.name
+      `SELECT DISTINCT r.id
        FROM rooms r
        WHERE r.target_list IN (
          SELECT l.name FROM list_contacts lc
          JOIN lists l ON l.id = lc.list_id
          WHERE lc.contact_id = ?
        )
-       OR r.id IN (
-         SELECT rg.room_id FROM room_groups rg
-         JOIN groups g ON (rg.group_id = g.jid OR rg.group_id = CAST(g.id AS TEXT))
-         JOIN contact_group_sources cgs ON cgs.group_id = g.id
-         WHERE cgs.contact_id = ?
-       )
        ORDER BY r.id ASC`,
     )
-    .all(contactRow.id, contactRow.id) as RoomRow[];
+    .all(contactRow.id) as RoomRow[];
 
-  const roomsSet = new Set<string>(
-    roomRows.map((r) =>
-      r.name && r.name !== r.id ? `${r.id} (${r.name})` : r.id,
-    ),
-  );
+  const roomsSet = new Set<string>(roomRows.map((r) => r.id));
   for (const group of uniqueGroups) {
     for (const r of group.rooms ?? []) {
       roomsSet.add(r);
@@ -1431,14 +1394,13 @@ export function getRooms(): Room[] {
   const db = getWapeDb();
   interface RoomRow {
     id: string;
-    name: string | null;
     target_list: string | null;
     created_at: number;
     updated_at: number;
   }
   const roomRows = db
     .query(
-      `SELECT id, name, target_list, created_at, updated_at FROM rooms ORDER BY id ASC`,
+      `SELECT id, target_list, created_at, updated_at FROM rooms ORDER BY id ASC`,
     )
     .all() as RoomRow[];
 
@@ -1475,7 +1437,6 @@ export function getRooms(): Room[] {
     const gData = groupsByRoom.get(r.id) ?? { ids: [], names: [] };
     return {
       id: r.id,
-      name: r.name ?? undefined,
       groupIds: gData.ids,
       groupJidRowIds: gData.ids,
       groupNames: gData.names,
@@ -1496,10 +1457,9 @@ export function getRoomById(id: string): Room | null {
 export function isGroupInRoom(
   group: { jid: string; subject: string },
   room: Room,
-  allRooms?: Room[],
+  _allRooms?: Room[],
 ) {
   const groupJid = group.jid.toLowerCase();
-  const groupSubject = group.subject.trim().toLowerCase();
 
   const idMatch = (room.groupIds ?? room.groupJidRowIds ?? []).some((rawId) => {
     const idString = String(rawId).toLowerCase();
@@ -1511,35 +1471,23 @@ export function isGroupInRoom(
   });
   if (idMatch) return true;
 
-  // Name match: if multiple rooms share this group subject, match by name alone is ambiguous and unsafe
-  const roomsToCheck = allRooms && allRooms.length > 0 ? allRooms : [room];
-  const countWithSameName = roomsToCheck.filter((r) =>
-    (r.groupNames ?? []).some(
-      (name) => name.trim().toLowerCase() === groupSubject,
-    ),
-  ).length;
-
-  if (countWithSameName === 1) {
-    const nameMatch = (room.groupNames ?? []).some(
-      (name) => name.trim().toLowerCase() === groupSubject,
-    );
-    if (nameMatch) return true;
-  }
-
   try {
     const db = getWapeDb();
     const row = db
       .query(
-        `SELECT 1 FROM room_groups rg
-         LEFT JOIN groups g ON (rg.group_id = CAST(g.id AS TEXT) OR rg.group_id = g.jid)
+        `SELECT 1
+         FROM room_groups rg
          WHERE rg.room_id = ?
            AND (
-             rg.group_id = ?
-             OR g.jid = ?
+             lower(rg.group_id) = lower(?)
+             OR (instr(lower(rg.group_id), '@') = 0 AND (
+               lower(rg.group_id) || '@g.us' = lower(?)
+               OR lower(rg.group_id) || '@s.whatsapp.net' = lower(?)
+             ))
            )
          LIMIT 1`,
       )
-      .get(room.id, group.jid, group.jid);
+      .get(room.id, group.jid, group.jid, group.jid);
     if (row) return true;
   } catch {
     // Database fallback
@@ -1558,10 +1506,10 @@ export function saveRoom(room: Room): void {
   db.transaction(() => {
     db.run(
       `INSERT INTO rooms (id, name, target_list, created_at, updated_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET name = excluded.name, target_list = excluded.target_list, updated_at = excluded.updated_at`,
+       ON CONFLICT(id) DO UPDATE SET name = NULL, target_list = excluded.target_list, updated_at = excluded.updated_at`,
       [
         roomId,
-        room.name ?? null,
+        null,
         room.targetList ? normalizeListName(room.targetList) : roomId,
         room.createdAt ?? now,
         now,
@@ -1695,7 +1643,7 @@ export function renameRoomId(
     // 1. Insert new room
     db.run(
       `INSERT INTO rooms (id, name, target_list, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
-      [cleanNewId, room.name ?? null, cleanNewId, room.createdAt, Date.now()],
+      [cleanNewId, null, cleanNewId, room.createdAt, Date.now()],
     );
 
     // 2. Re-point room_groups

@@ -834,7 +834,6 @@ describe("WhatsApp Group Link Extractor", () => {
     const testRooms: Room[] = [
       {
         id: "room_one",
-        name: "Room One",
         groupIds: ["group1@g.us", "group2@g.us"],
         groupNames: ["Group Alpha", "Group Beta"],
         targetList: "room_one.txt",
@@ -844,7 +843,6 @@ describe("WhatsApp Group Link Extractor", () => {
       },
       {
         id: "room_two",
-        name: "Room Two",
         groupIds: ["group2@g.us"],
         groupNames: ["Group Beta"],
         targetList: "room_two.txt",
@@ -883,10 +881,10 @@ describe("WhatsApp Group Link Extractor", () => {
       testRooms,
     );
 
-    // Alpha is in Room One
-    expect(alphaFormatted).toContain("[Room: Room One]");
-    // Beta is in both Room One and Room Two, comma-separated
-    expect(betaFormatted).toContain("[Rooms: Room One, Room Two]");
+    // Alpha is in room_one
+    expect(alphaFormatted).toContain("[Room: room_one]");
+    // Beta is in both room_one and room_two, comma-separated
+    expect(betaFormatted).toContain("[Rooms: room_one, room_two]");
     // Gamma is a group not in any room
     expect(gammaFormatted).toContain("[No Room]");
     // DM is a direct message
@@ -896,13 +894,13 @@ describe("WhatsApp Group Link Extractor", () => {
     const sections = formatExtractedLinkGroups(results, testRooms);
     expect(sections.length).toBe(3);
     expect(sections[0]).toBe(
-      `[Room One]\nhttps://chat.whatsapp.com/AlphaLink111`,
+      `[room_one]\nhttps://chat.whatsapp.com/AlphaLink111`,
     );
     expect(sections[1]).toBe(
       `[others]\nhttps://chat.whatsapp.com/DirectLink444\nhttps://chat.whatsapp.com/GammaLink333`,
     );
     expect(sections[2]).toBe(
-      `https://chat.whatsapp.com/BetaLink222 [Room One, Room Two]`,
+      `https://chat.whatsapp.com/BetaLink222 [room_one, room_two]`,
     );
 
     // Verify case-insensitive alphabetical ordering within sections
@@ -922,7 +920,7 @@ describe("WhatsApp Group Link Extractor", () => {
     ];
     const roomOneSections = formatExtractedLinkGroups(unsortedItems, testRooms);
     expect(roomOneSections[0]).toBe(
-      `[Room One]\nhttps://chat.whatsapp.com/Apple\nhttps://chat.whatsapp.com/banana\nhttps://chat.whatsapp.com/zebra`,
+      `[room_one]\nhttps://chat.whatsapp.com/Apple\nhttps://chat.whatsapp.com/banana\nhttps://chat.whatsapp.com/zebra`,
     );
 
     sqlite.close();
@@ -1498,7 +1496,6 @@ describe("Group and Community Extractor", () => {
 
     saveRoom({
       id: "investors-room",
-      name: "Investors Hub",
       groupIds: ["120363011111111111@g.us"],
       groupNames: ["Landlords Forum"],
       createdAt: Date.now(),
@@ -1567,13 +1564,60 @@ describe("Group and Community Extractor", () => {
     const landlordsGroup = provenance?.groups.find(
       (g) => g.subject === "Landlords Forum",
     );
-    expect(landlordsGroup?.rooms).toContain("investors-room (Investors Hub)");
-    expect(provenance?.rooms).toContain("investors-room (Investors Hub)");
+    expect(landlordsGroup?.rooms).toContain("investors-room");
+    expect(provenance?.rooms).toContain("investors-room");
 
     const unassignedGroup = provenance?.groups.find(
       (g) => g.subject === "Crypto Traders Lagos",
     );
     expect(unassignedGroup?.rooms).toEqual([]);
+  });
+
+  it("does not attribute a contact group to a room by subject name when the group JID is not in that room", async () => {
+    const { recordScanProvenance, getContactProvenance, saveRoom } =
+      await import("../src/services/wape-store");
+
+    saveRoom({
+      id: "gunner",
+      groupIds: ["120363000000000001@g.us"],
+      groupNames: ["Developers Hub"],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    recordScanProvenance({
+      type: "primary",
+      label: "Primary Backup",
+      ownerPhone: "+2348000000000",
+      groups: [
+        {
+          jid: "120363000000000001@g.us",
+          subject: "Developers Hub",
+          communityName: null,
+          phones: ["+2347071673743"],
+        },
+        {
+          jid: "120363000000000999@g.us",
+          subject: "Developers Hub",
+          communityName: null,
+          phones: ["+2347071673743"],
+        },
+      ],
+    });
+
+    const provenance = getContactProvenance("07071673743");
+    expect(provenance).not.toBeNull();
+
+    const inRoom = provenance?.groups.find(
+      (g) => g.jid === "120363000000000001@g.us",
+    );
+    expect(inRoom?.rooms).toEqual(["gunner"]);
+
+    const notInRoom = provenance?.groups.find(
+      (g) => g.jid === "120363000000000999@g.us",
+    );
+    expect(notInRoom?.rooms).toEqual([]);
+    expect(provenance?.rooms).toEqual(["gunner"]);
   });
 
   it("migrates all legacy text lists, rooms, links, and ignored groups to SQLite on first run", async () => {
@@ -1892,7 +1936,7 @@ describe("Group and Community Extractor", () => {
     }
   });
 
-  it("identifies whether a group belongs to a room by JID or group name", async () => {
+  it("identifies whether a group belongs to a room by stable group ID only", async () => {
     const { isGroupInRoom } = await import("../src/services/wape-store");
 
     const sampleRoom = {
@@ -1911,13 +1955,13 @@ describe("Group and Community Extractor", () => {
       ),
     ).toBe(true);
 
-    // Match by Name
+    // Same subject but different JID must not match (prevents false room attribution)
     expect(
       isGroupInRoom(
         { jid: "120363099999999999@g.us", subject: "Lekki Landlords" },
         sampleRoom,
       ),
-    ).toBe(true);
+    ).toBe(false);
 
     // No match
     expect(

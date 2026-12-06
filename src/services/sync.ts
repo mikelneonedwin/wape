@@ -67,7 +67,6 @@ export interface SyncContactGroupSourceRecord {
 
 export interface SyncRoomRecord {
   id: string;
-  name: string | null;
   targetList: string | null;
   createdAt: number;
   updatedAt: number;
@@ -395,11 +394,10 @@ export function createSyncSnapshot(): SyncSnapshot {
 
   const rooms = db
     .query(
-      `SELECT id, name, target_list, created_at, updated_at FROM rooms ORDER BY id ASC`,
+      `SELECT id, target_list, created_at, updated_at FROM rooms ORDER BY id ASC`,
     )
     .all() as {
     id: string;
-    name: string | null;
     target_list: string | null;
     created_at: number;
     updated_at: number;
@@ -491,7 +489,6 @@ export function createSyncSnapshot(): SyncSnapshot {
       })),
       rooms: rooms.map((row) => ({
         id: row.id,
-        name: row.name,
         targetList: row.target_list,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -938,10 +935,9 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
     }
 
     const roomRows = db
-      .query(`SELECT id, name, target_list, created_at, updated_at FROM rooms`)
+      .query(`SELECT id, target_list, created_at, updated_at FROM rooms`)
       .all() as {
       id: string;
-      name: string | null;
       target_list: string | null;
       created_at: number;
       updated_at: number;
@@ -950,7 +946,6 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
       string,
       {
         id: string;
-        name: string | null;
         targetList: string | null;
         createdAt: number;
         updatedAt: number;
@@ -959,7 +954,6 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
     for (const row of roomRows) {
       roomState.set(row.id, {
         id: row.id,
-        name: row.name,
         targetList: row.target_list,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
@@ -978,11 +972,10 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
       if (!existing) {
         db.run(
           `INSERT INTO rooms (id, name, target_list, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
-          [id, item.name ?? null, item.targetList ?? id, createdAt, updatedAt],
+          [id, null, item.targetList ?? id, createdAt, updatedAt],
         );
         roomState.set(id, {
           id,
-          name: item.name ?? null,
           targetList: item.targetList ?? id,
           createdAt,
           updatedAt,
@@ -993,32 +986,27 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
 
       const nextCreatedAt = Math.min(existing.createdAt, createdAt);
       const nextUpdatedAt = Math.max(existing.updatedAt, updatedAt);
-      let nextName = existing.name;
       let nextTargetList = existing.targetList;
 
       if (updatedAt > existing.updatedAt) {
-        nextName = item.name ?? null;
         nextTargetList = item.targetList ?? id;
       } else if (updatedAt === existing.updatedAt) {
-        nextName = mergeNullableText(item.name ?? null, existing.name);
         nextTargetList = mergeNullableText(
           item.targetList ?? null,
           existing.targetList,
         );
       }
 
-      const semanticChanged =
-        nextName !== existing.name || nextTargetList !== existing.targetList;
+      const semanticChanged = nextTargetList !== existing.targetList;
       if (
         semanticChanged ||
         nextCreatedAt !== existing.createdAt ||
         nextUpdatedAt !== existing.updatedAt
       ) {
         db.run(
-          `UPDATE rooms SET name = ?, target_list = ?, created_at = ?, updated_at = ? WHERE id = ?`,
-          [nextName, nextTargetList, nextCreatedAt, nextUpdatedAt, id],
+          `UPDATE rooms SET name = NULL, target_list = ?, created_at = ?, updated_at = ? WHERE id = ?`,
+          [nextTargetList, nextCreatedAt, nextUpdatedAt, id],
         );
-        existing.name = nextName;
         existing.targetList = nextTargetList;
         existing.createdAt = nextCreatedAt;
         existing.updatedAt = nextUpdatedAt;

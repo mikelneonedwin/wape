@@ -123,6 +123,8 @@ interface ChatExportCommandOptions extends ExportFilterOptions {
   fuzzy?: boolean;
   backup?: string;
   key?: string;
+  target?: string[];
+  label?: string[];
 }
 
 interface ChatSearchCommandOptions extends ExportFilterOptions {
@@ -231,78 +233,157 @@ async function handleChatExport(
       allowedJidRowIds = new Set(scopedGroups.map((g) => g.jidRowId));
     }
 
-    let resolvedChat: ResolvedChat | null = null;
+    const explicitTargets = (opts?.target ?? [])
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const transcriptMode = explicitTargets.length > 0;
+    const targets = transcriptMode
+      ? explicitTargets
+      : target && target.trim()
+        ? [target.trim()]
+        : [];
 
-    if (target && target.trim()) {
-      const cleanTarget = target.trim();
+    const resolveOneTarget = async (
+      cleanTarget: string,
+    ): Promise<ResolvedChat | null> => {
       const matches = await findMatchingChats(db, cleanTarget, {
         fuzzy: opts?.fuzzy,
         allowedJidRowIds,
       });
 
       if (matches.length === 1) {
-        resolvedChat = matches[0] ?? null;
-      } else if (matches.length > 1) {
+        return matches[0] ?? null;
+      }
+      if (matches.length > 1) {
         if (!process.stdout.isTTY) {
-          resolvedChat = matches[0] ?? null;
-        } else {
-          const pickedChatId = await select<number>({
-            message: `Multiple chats matched '${cleanTarget}'. Select chat to export:`,
-            choices: matches.map((m) => ({
-              name: `${m.subject || m.username || formatSenderPhone(m.phone) || "Unknown"} ${m.isGroup ? pc.dim("(Group)") : pc.dim("(Direct Chat)")}`,
-              value: m.chatId,
-            })),
-          });
-          resolvedChat = matches.find((m) => m.chatId === pickedChatId) ?? null;
+          return matches[0] ?? null;
         }
+        const pickedChatId = await select<number>({
+          message: `Multiple chats matched '${cleanTarget}'. Select chat to export:`,
+          choices: matches.map((m) => ({
+            name: `${m.subject || m.username || formatSenderPhone(m.phone) || "Unknown"} ${m.isGroup ? pc.dim("(Group)") : pc.dim("(Direct Chat)")}`,
+            value: m.chatId,
+          })),
+        });
+        return matches.find((m) => m.chatId === pickedChatId) ?? null;
+      }
+
+      console.error(
+        pc.red(
+          `\n❌ Error: Could not find chat or contact matching: '${cleanTarget}'${!opts?.fuzzy ? pc.dim(" (use --fuzzy to enable partial matching)") : ""}\n`,
+        ),
+      );
+      process.exit(1);
+    };
+
+    if (targets.length > 0) {
+      const labels = opts?.label ?? [];
+      if (labels.length > targets.length) {
+        console.error(
+          pc.yellow(
+            `\nWarning: received ${labels.length} label(s) for ${targets.length} target(s). Extra labels will be ignored.\n`,
+          ),
+        );
+      }
+      const sections: string[] = [];
+      let totalMessages = 0;
+      const exportedNames: string[] = [];
+
+      for (let i = 0; i < targets.length; i++) {
+        const cleanTarget = targets[i]!;
+        const resolvedChat = await resolveOneTarget(cleanTarget);
+        if (!resolvedChat) {
+          console.error(pc.red("\n❌ Error: Could not resolve target chat.\n"));
+          process.exit(1);
+        }
+
+        const { text, messageCount } = await exportChatMessages(
+          db,
+          resolvedChat,
+          opts ?? {},
+        );
+        if (messageCount === 0) {
+          console.error(
+            pc.yellow(
+              `\nNo messages found matching the specified criteria for chat '${resolvedChat.subject || resolvedChat.phone || cleanTarget}'.\n`,
+            ),
+          );
+          continue;
+        }
+
+        const label =
+          opts?.label?.[i]?.trim() ||
+          resolvedChat.subject ||
+          resolvedChat.username ||
+          formatSenderPhone(resolvedChat.phone) ||
+          cleanTarget;
+
+        sections.push(transcriptMode ? `# ${label}\n\n${text}` : text);
+        totalMessages += messageCount;
+        exportedNames.push(label);
+      }
+
+      if (sections.length === 0) {
+        return;
+      }
+
+      const output = sections.join("\n\n");
+      if (!process.stdout.isTTY) {
+        process.stdout.write(output + "\n");
+        return;
+      }
+
+      const copied = await copyToClipboard(output);
+      if (copied) {
+        console.log(
+          pc.green(
+            `\n📋 Copied ${totalMessages.toLocaleString()} message(s) to clipboard from ${sections.length} chat(s): ${pc.bold(exportedNames.join(", "))}\n`,
+          ),
+        );
       } else {
+        console.log(output);
+      }
+      return;
+    }
+
+    // No target provided: pick from scoped groups
+    let resolvedChat: ResolvedChat | null = null;
+    if (scopedGroups.length === 0) {
+      console.log(pc.yellow("\nNo group chats available to export.\n"));
+      return;
+    }
+
+    if (scopedGroups.length === 1 && opts?.groupSearch && scopedGroups[0]) {
+      const singleGroup = scopedGroups[0];
+      resolvedChat = await resolveTargetChat(db, singleGroup.subject, {
+        allowedJidRowIds: new Set([singleGroup.jidRowId]),
+      });
+    } else {
+      if (!process.stdout.isTTY) {
         console.error(
           pc.red(
-            `\n❌ Error: Could not find chat or contact matching: '${cleanTarget}'${!opts?.fuzzy ? pc.dim(" (use --fuzzy to enable partial matching)") : ""}\n`,
+            "\n❌ Error: Target chat/group or --group-search required when running non-interactively.\n",
           ),
         );
         process.exit(1);
       }
-    } else {
-      // No target provided: pick from scoped groups
-      if (scopedGroups.length === 0) {
-        console.log(pc.yellow("\nNo group chats available to export.\n"));
-        return;
-      }
 
-      if (scopedGroups.length === 1 && opts?.groupSearch && scopedGroups[0]) {
-        // Auto-select single matching group from --group-search
-        const singleGroup = scopedGroups[0];
-        resolvedChat = await resolveTargetChat(db, singleGroup.subject, {
-          allowedJidRowIds: new Set([singleGroup.jidRowId]),
+      const pickedJidRowId = await select<number>({
+        message: "Select group chat to export transcript:",
+        choices: scopedGroups.map((g) => ({
+          name: formatGroupLabel(g),
+          value: g.jidRowId,
+        })),
+        pageSize: 16,
+      });
+
+      const pickedGroup = scopedGroups.find(
+        (g) => g.jidRowId === pickedJidRowId,
+      );
+      if (pickedGroup) {
+        resolvedChat = await resolveTargetChat(db, pickedGroup.subject, {
+          allowedJidRowIds: new Set([pickedGroup.jidRowId]),
         });
-      } else {
-        if (!process.stdout.isTTY) {
-          console.error(
-            pc.red(
-              "\n❌ Error: Target chat/group or --group-search required when running non-interactively.\n",
-            ),
-          );
-          process.exit(1);
-        }
-
-        const pickedJidRowId = await select<number>({
-          message: "Select group chat to export transcript:",
-          choices: scopedGroups.map((g) => ({
-            name: formatGroupLabel(g),
-            value: g.jidRowId,
-          })),
-          pageSize: 16,
-        });
-
-        const pickedGroup = scopedGroups.find(
-          (g) => g.jidRowId === pickedJidRowId,
-        );
-        if (pickedGroup) {
-          resolvedChat = await resolveTargetChat(db, pickedGroup.subject, {
-            allowedJidRowIds: new Set([pickedGroup.jidRowId]),
-          });
-        }
       }
     }
 
@@ -318,7 +399,7 @@ async function handleChatExport(
     );
 
     if (messageCount === 0) {
-      console.log(
+      console.error(
         pc.yellow(
           `\nNo messages found matching the specified criteria for chat '${resolvedChat.subject || resolvedChat.phone || target || "Selected Chat"}'.\n`,
         ),
@@ -326,13 +407,11 @@ async function handleChatExport(
       return;
     }
 
-    // If piped / redirected to file or another command, stream raw text to stdout
     if (!process.stdout.isTTY) {
       process.stdout.write(text + "\n");
       return;
     }
 
-    // Default interactive terminal behavior: copy to clipboard and print summary
     const copied = await copyToClipboard(text);
     if (copied) {
       console.log(
@@ -341,7 +420,6 @@ async function handleChatExport(
         ),
       );
     } else {
-      // If headless/no clipboard available, print directly to terminal
       console.log(text);
     }
   } catch (error) {
@@ -368,6 +446,7 @@ async function executeGroupExport(
     sourceLabel?: string;
     ownerPhone?: string | null;
     allGroups?: GroupSummary[];
+    stdout?: boolean;
   },
 ) {
   if (targetGroupJids.length === 0) {
@@ -376,7 +455,7 @@ async function executeGroupExport(
   }
 
   // Confirmation view - only show for ad-hoc group selections, skip for room scans to keep output concise
-  if (!options?.roomContext) {
+  if (!options?.roomContext && !options?.stdout) {
     console.log(pc.cyan("\n" + "=".repeat(68)));
     console.log(
       pc.bold(
@@ -406,6 +485,18 @@ async function executeGroupExport(
       console.log(pc.yellow("Operation cancelled."));
       return;
     }
+  }
+
+  if (options?.stdout) {
+    console.error(
+      pc.dim("\nExtracting and sieving unique Nigerian phone numbers..."),
+    );
+    const { uniqueNigerianNumbers: uniqueExtracts } =
+      await extractNigerianNumbersWithGroupMapping(db, targetGroupJids);
+    for (const phone of Array.from(uniqueExtracts).sort()) {
+      console.log(phone);
+    }
+    return;
   }
 
   let targetListName: string;
@@ -658,6 +749,7 @@ async function scanSingleRoom(
     scanType?: "primary" | "oneoff";
     sourceLabel?: string;
     ownerPhone?: string | null;
+    stdout?: boolean;
   },
 ) {
   const resolved = resolveRoomGroups(room, groups);
@@ -674,14 +766,15 @@ async function scanSingleRoom(
       ? ` • ${pc.yellow(`${missingNames.length} missing/exited skipped`)}`
       : "";
 
-  console.log(
+  const log = opts?.stdout ? console.error : console.log;
+  log(
     pc.cyan(
       `\n🏠 Scanning Room '${pc.bold(room.id)}' (${activeJids.length} active groups${missingBadge})...`,
     ),
   );
 
   if (activeJids.length === 0) {
-    console.log(pc.yellow(`No active groups to scan in room '${room.id}'.\n`));
+    log(pc.yellow(`No active groups to scan in room '${room.id}'.\n`));
     return;
   }
 
@@ -699,6 +792,7 @@ async function scanSingleRoom(
       (opts?.scanType === "oneoff" ? "One-off Backup" : "Primary Backup"),
     ownerPhone: opts?.ownerPhone ?? null,
     allGroups: groups,
+    stdout: opts?.stdout,
   });
 }
 
@@ -730,6 +824,10 @@ program
   .option("--main", "Force output to global main list")
   .option("--lock", "Force output to global lock list")
   .option("--include-ignored", "Include ignored groups in ad-hoc selection")
+  .option(
+    "--stdout",
+    "Print extracted contacts to stdout without saving to any list or recording provenance",
+  )
   .action(
     async (
       target?: string,
@@ -742,11 +840,13 @@ program
         main?: boolean;
         lock?: boolean;
         includeIgnored?: boolean;
+        stdout?: boolean;
       },
     ) => {
       try {
-        console.log(pc.cyan("\n📱 wape - WhatsApp Group Contact Scanner\n"));
-        console.log(pc.dim("Decrypting / preparing SQLite database..."));
+        const out = options?.stdout ? console.error : console.log;
+        out(pc.cyan("\n📱 wape - WhatsApp Group Contact Scanner\n"));
+        out(pc.dim("Decrypting / preparing SQLite database..."));
         const { db, groups } = await loadDbAndGroups(
           options?.backup,
           options?.key,
@@ -780,6 +880,13 @@ program
             );
             process.exit(1);
           }
+        } else if (options?.stdout && !process.stdout.isTTY) {
+          console.error(
+            pc.red(
+              "\n❌ Error: --stdout requires a room target when running non-interactively.\n",
+            ),
+          );
+          process.exit(1);
         } else if (rooms.length > 0) {
           const scanMode = await select<"room" | "adhoc">({
             message: "Choose scan method:",
@@ -818,8 +925,17 @@ program
             scanType,
             sourceLabel: backupLabel,
             ownerPhone: detectedOwner,
+            stdout: options?.stdout,
           });
         } else {
+          if (options?.stdout && !process.stdout.isTTY) {
+            console.error(
+              pc.red(
+                "\n❌ Error: --stdout requires a room target when running non-interactively.\n",
+              ),
+            );
+            process.exit(1);
+          }
           const ignoredJids = getIgnoredJidSet();
           const availableGroups = options?.includeIgnored
             ? groups
@@ -866,6 +982,7 @@ program
             sourceLabel: backupLabel,
             ownerPhone: detectedOwner,
             allGroups: groups,
+            stdout: options?.stdout,
           });
         }
       } catch (error) {
@@ -1372,6 +1489,18 @@ oneoffChatsCmd
     "--fuzzy",
     "Enable fuzzy/partial matching on target name or phone number",
   )
+  .option(
+    "--target <target>",
+    "Chat target to include in a transcript export (repeatable)",
+    (value: string, previous: string[] = []) => [...previous, value],
+    [] as string[],
+  )
+  .option(
+    "--label <label>",
+    "Label for the matching --target in transcript mode (repeatable)",
+    (value: string, previous: string[] = []) => [...previous, value],
+    [] as string[],
+  )
   .action(handleChatExport);
 
 oneoffChatsCmd
@@ -1438,6 +1567,18 @@ oneoffCmd
   .option(
     "--fuzzy",
     "Enable fuzzy/partial matching on target name or phone number",
+  )
+  .option(
+    "--target <target>",
+    "Chat target to include in a transcript export (repeatable)",
+    (value: string, previous: string[] = []) => [...previous, value],
+    [] as string[],
+  )
+  .option(
+    "--label <label>",
+    "Label for the matching --target in transcript mode (repeatable)",
+    (value: string, previous: string[] = []) => [...previous, value],
+    [] as string[],
   )
   .action(handleChatExport);
 
@@ -1511,10 +1652,7 @@ function handleOneoffGroupSearch(
   const subjectsToRooms = new Map<string, string[]>();
 
   for (const room of allRooms) {
-    const rName =
-      room.name && room.name !== room.id
-        ? `${room.id} (${room.name})`
-        : room.id;
+    const rName = room.id;
 
     for (const rawId of room.groupIds ?? room.groupJidRowIds ?? []) {
       const idStr = String(rawId).toLowerCase();
@@ -4114,6 +4252,18 @@ chatsCmd
   .option(
     "--fuzzy",
     "Enable fuzzy/partial matching on target name or phone number",
+  )
+  .option(
+    "--target <target>",
+    "Chat target to include in a transcript export (repeatable)",
+    (value: string, previous: string[] = []) => [...previous, value],
+    [] as string[],
+  )
+  .option(
+    "--label <label>",
+    "Label for the matching --target in transcript mode (repeatable)",
+    (value: string, previous: string[] = []) => [...previous, value],
+    [] as string[],
   )
   .option(
     "-b, --backup <path>",
