@@ -81,7 +81,7 @@ export function getLinkMatchingRoomNames(
       };
       for (const room of allRooms) {
         if (isGroupInRoom(groupItem, room, allRooms)) {
-          matchingRoomNames.add(room.name || room.id);
+          matchingRoomNames.add(room.id);
         }
       }
     }
