@@ -326,16 +326,6 @@ export async function fetchAllGroups(db: AppDatabase): Promise<GroupSummary[]> {
     });
   }
 
-  // Update total participant count for Community Roots to represent the full community
-  for (const g of validGroups) {
-    if (g.isCommunityRoot && g.communityName) {
-      const commMembers = communityParticipantsMap.get(g.communityName);
-      if (commMembers && commMembers.size > g.participantCount) {
-        g.participantCount = commMembers.size;
-      }
-    }
-  }
-
   // Sort groups:
   // 1. Communities first (alphabetical by communityName), Standalone at the bottom
   // 2. Within each community:

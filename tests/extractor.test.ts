@@ -1005,7 +1005,7 @@ describe("Group and Community Extractor", () => {
 
     const root = groups.find((g) => g.subject === "Tech Community");
     expect(root?.isCommunityRoot).toBe(true);
-    expect(root?.participantCount).toBe(4);
+    expect(root?.participantCount).toBe(1);
     expect(root?.communityName).toBe("Tech Community");
 
     const ann = groups.find(
@@ -2631,11 +2631,11 @@ describe("Chat Exporter & Search Service", () => {
       },
     ];
 
-    // 1. Verify formatGroupLabel calls out Community Record
+    // 1. Verify formatGroupLabel calls out Community
     const rootLabel = formatGroupLabel(groups[0]!);
-    expect(rootLabel).toContain("[🏛️ Community Record]");
+    expect(rootLabel).toContain("[🏛️ Community]");
     expect(rootLabel).toContain("Designers Hub");
-    expect(rootLabel).toContain("300 total members");
+    expect(rootLabel).toContain("300 members");
 
     // 2. Verify Announcement label
     const annLabel = formatGroupLabel(groups[1]!);

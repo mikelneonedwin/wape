@@ -4836,7 +4836,7 @@ program
       roomMatches.forEach((item, idx) => {
         const num = pc.dim((idx + 1).toString().padStart(2, " ") + ".");
         console.log(
-          `  ${num} ${pc.white(item.subject)} ${pc.dim(`(ID: ${item.id})`)}`,
+          `  ${num} ${formatGroupLabel(item)} ${pc.dim(`(ID: ${item.id})`)}`,
         );
       });
       console.log("=".repeat(75) + "\n");
