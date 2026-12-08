@@ -313,11 +313,7 @@ export function formatGroupLabel(group: {
   const isAnn = group.isAnnouncement ?? group.groupType === 3;
 
   if (isRoot) {
-    const totalCount =
-      group.participantCount !== undefined
-        ? ` ${pc.dim(`(${group.participantCount.toLocaleString()} total members)`)}`
-        : "";
-    return `${pc.magenta(pc.bold("[🏛️ Community Record]"))} ${group.subject}${totalCount}`;
+    return `${pc.magenta(pc.bold("[🏛️ Community]"))} ${group.subject}${countLabel}`;
   }
 
   if (group.communityName) {
@@ -424,9 +420,9 @@ export function printGroups(
       const isAnn = item.isAnnouncement ?? item.groupType === 3;
 
       if (isRoot) {
-        const countLabel = ` ${pc.dim(`(${item.participantCount.toLocaleString()} total members)`)}`;
+        const countLabel = ` ${pc.dim(`(${item.participantCount.toLocaleString()} members)`)}`;
         console.log(
-          `    ${num} ${pc.magenta(pc.bold("[Community Record]"))} ${item.subject}${countLabel}`,
+          `    ${num} ${pc.magenta(pc.bold("[Community]"))} ${item.subject}${countLabel}`,
         );
       } else if (isAnn) {
         const countLabel = ` ${pc.dim(`(${item.participantCount.toLocaleString()} members)`)}`;
@@ -538,17 +534,14 @@ export function printRoomDetail(room: Room, groups?: GroupSummary[]): void {
   } else {
     resolved.resolvedItems.forEach((item, idx) => {
       const num = pc.dim((idx + 1).toString().padStart(2, " ") + ".");
-      if (groups) {
-        if (!item.isMissing) {
-          console.log(`  ${num} ${formatGroupLabel(item)}`);
-        } else {
-          console.log(
-            `  ${num} ${pc.red(`[⚠️ MISSING / EXITED]`)} ${pc.strikethrough(pc.dim(item.subject))} ${pc.dim(`(ID: ${item.id} • Read-only)`)}`,
-          );
-        }
+      if (!item.isMissing) {
+        console.log(`  ${num} ${formatGroupLabel(item)}`);
       } else {
+        const comm = item.communityName
+          ? `${pc.cyan(`[🏛️ ${item.communityName}]`)} └─ `
+          : "";
         console.log(
-          `  ${num} ${pc.white(item.subject)} ${pc.dim(`(ID: ${item.id})`)}`,
+          `  ${num} ${comm}${pc.red(`[⚠️ MISSING / EXITED]`)} ${pc.strikethrough(pc.dim(item.subject))} ${pc.dim(`(ID: ${item.id} • Read-only)`)}`,
         );
       }
     });
@@ -616,10 +609,10 @@ export function printRoomGroups(room: Room, groups?: GroupSummary[]): void {
       if (isRoot) {
         const countLabel =
           item.participantCount !== undefined
-            ? ` ${pc.dim(`(${item.participantCount.toLocaleString()} total members)`)}`
+            ? ` ${pc.dim(`(${item.participantCount.toLocaleString()} members)`)}`
             : "";
         console.log(
-          `    ${num} ${pc.magenta(pc.bold("[Community Record]"))} ${item.subject}${countLabel}`,
+          `    ${num} ${pc.magenta(pc.bold("[Community]"))} ${item.subject}${countLabel}`,
         );
       } else if (isAnn) {
         const countLabel =
@@ -660,7 +653,7 @@ export function printRoomGroups(room: Room, groups?: GroupSummary[]): void {
       } else {
         const countLabel =
           item.participantCount !== undefined
-            ? ` ${pc.dim(`(${item.participantCount} members)`)}`
+            ? ` ${pc.dim(`(${item.participantCount.toLocaleString()} members)`)}`
             : "";
         console.log(`  ${num} ${item.subject}${countLabel}`);
       }
@@ -725,18 +718,18 @@ export function printRoomAudit(
 
       let typeBadge = "";
       if (item.isCommunityRoot) {
-        typeBadge = `${pc.magenta(pc.bold("[Community Record]"))} `;
+        typeBadge = `${pc.magenta(pc.bold("[Community]"))} `;
       } else if (item.isAnnouncement) {
         typeBadge = `${pc.yellow("[Announcement]")} `;
       }
 
       const commText = item.isCommunityRoot
-        ? "Community Record (Parent)"
+        ? "Community (Parent)"
         : item.communityName
           ? item.communityName
           : "None (Standalone)";
 
-      const totalLabel = item.isCommunityRoot ? " total members" : " members";
+      const totalLabel = " members";
 
       console.log(
         `\n  ${num} ${statusBadge} ${typeBadge}${pc.bold(item.subject)} ${pc.dim(`(${item.totalMembers.toLocaleString()}${totalLabel})`)}`,
@@ -770,8 +763,11 @@ export function printRoomAudit(
   if (showAll && missingItems.length > 0) {
     console.log(pc.dim("\n  Missing or Exited Groups:"));
     missingItems.forEach((item) => {
+      const comm = item.communityName
+        ? `${pc.cyan(`[🏛️ ${item.communityName}]`)} `
+        : "";
       console.log(
-        `    ${pc.red("[MISSING]")} ${pc.dim(item.subject)} ${pc.dim(`(ID: ${item.id})`)}`,
+        `    ${pc.red("[MISSING]")} ${comm}${pc.dim(item.subject)} ${pc.dim(`(ID: ${item.id})`)}`,
       );
     });
   }
@@ -839,7 +835,7 @@ export function printExitableAudit(
       const isRoot = item.isCommunityRoot;
       const isAnn = item.isAnnouncement;
       const typeBadge = isRoot
-        ? ` ${pc.magenta(pc.bold("[Community Record]"))}`
+        ? ` ${pc.magenta(pc.bold("[Community]"))}`
         : isAnn
           ? ` ${pc.yellow("[Announcement Group]")}`
           : "";
@@ -850,7 +846,7 @@ export function printExitableAudit(
 
       const memberText =
         item.totalMembers > 0
-          ? ` (${item.totalMembers.toLocaleString()}${isRoot ? " total" : ""} members)`
+          ? ` (${item.totalMembers.toLocaleString()} members)`
           : "";
 
       console.log(

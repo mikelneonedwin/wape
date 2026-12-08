@@ -251,7 +251,7 @@ export function printIgnoredGroups(groups?: GroupSummary[]): void {
       const isAnn = item.isAnnouncement;
       const countLabel =
         item.participantCount !== undefined
-          ? ` ${pc.dim(`(${item.participantCount.toLocaleString()}${isRoot ? " total" : ""} members)`)}`
+          ? ` ${pc.dim(`(${item.participantCount.toLocaleString()} members)`)}`
           : "";
       const missingBadge = item.isMissing
         ? ` ${pc.red("[⚠️ NOT IN CURRENT BACKUP]")}`
@@ -259,7 +259,7 @@ export function printIgnoredGroups(groups?: GroupSummary[]): void {
 
       if (isRoot) {
         console.log(
-          `    ${num} ${pc.magenta(pc.bold("[Community Record]"))} ${item.subject}${countLabel}${missingBadge} ${pc.dim(`(${item.jid})`)}`,
+          `    ${num} ${pc.magenta(pc.bold("[Community]"))} ${item.subject}${countLabel}${missingBadge} ${pc.dim(`(${item.jid})`)}`,
         );
       } else if (isAnn) {
         console.log(
