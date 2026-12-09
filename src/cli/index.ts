@@ -16,6 +16,7 @@ import {
   extractWhatsAppGroupLinks,
   extractWhatsAppGroupLinksWithSources,
   fetchAllGroups,
+  fetchCommunities,
   getExitedGroupJids,
   resolveRoomGroups,
   type GroupSummary,
@@ -3725,6 +3726,110 @@ async function handleUnignore(options?: { backup?: string; key?: string }) {
 /**
  * Groups Handler & Command
  */
+async function handleCommunities(options?: {
+  backup?: string;
+  key?: string;
+  members?: boolean;
+}) {
+  try {
+    const dbPath = await ensureDecryptedDatabase({
+      backupPath: options?.backup,
+      backupKey: options?.key,
+    });
+    const db = getDatabase(dbPath);
+    const communities = await fetchCommunities(db);
+    const exitedCommunities = getExitedGroupJids(
+      db,
+      communities.map((community) => community.jidRowId),
+    );
+    const activeCommunities = communities.filter(
+      (community) => !exitedCommunities.has(community.jidRowId),
+    );
+
+    if (activeCommunities.length === 0) {
+      console.log(pc.yellow("\nNo communities found in the backup.\n"));
+      return;
+    }
+
+    const groupsByCommunity = new Map<string, GroupSummary[]>();
+    if (options?.members) {
+      const groups = await fetchAllGroups(db);
+      const exited = getExitedGroupJids(
+        db,
+        groups.map((group) => group.jidRowId),
+      );
+      for (const group of groups) {
+        if (!group.communityName || !group.isSubgroup) continue;
+        if (exited.has(group.jidRowId)) continue;
+        const list = groupsByCommunity.get(group.communityName) ?? [];
+        list.push(group);
+        groupsByCommunity.set(group.communityName, list);
+      }
+      for (const list of groupsByCommunity.values()) {
+        list.sort(
+          (a, b) =>
+            b.participantCount - a.participantCount ||
+            a.subject.localeCompare(b.subject),
+        );
+      }
+    }
+
+    console.log(
+      pc.cyan(
+        `\n🏘️  Communities you are part of (${activeCommunities.length} total):\n`,
+      ),
+    );
+
+    const maxCountWidth = Math.max(
+      ...activeCommunities.map(
+        (community) => community.memberCount.toLocaleString().length,
+      ),
+      1,
+    );
+
+    activeCommunities.forEach((community, index) => {
+      const num = pc.dim(`${(index + 1).toString().padStart(2, " ")}.`);
+      const count = pc.yellow(
+        community.memberCount.toLocaleString().padStart(maxCountWidth, " "),
+      );
+      console.log(
+        `  ${num} ${count} ${pc.dim("members")}  ${pc.bold(community.subject)}`,
+      );
+
+      if (options?.members) {
+        const memberGroups = groupsByCommunity.get(community.subject) ?? [];
+        if (memberGroups.length === 0) {
+          console.log(
+            pc.dim(
+              "        - No member groups you are part of found in this backup",
+            ),
+          );
+        } else {
+          for (const group of memberGroups) {
+            console.log(
+              `        ${pc.dim("-")} ${pc.bold(group.subject)} ${pc.dim(
+                `(${group.participantCount.toLocaleString()} members)`,
+              )}`,
+            );
+          }
+        }
+        console.log();
+      }
+    });
+
+    if (!options?.members) {
+      console.log();
+    }
+  } catch (error) {
+    console.error(
+      pc.red(
+        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+    process.exit(1);
+  }
+}
+
 async function handleGroups(
   query?: string,
   options?: {
@@ -3919,6 +4024,23 @@ groupsCmd
   .option("-l, --limit <number>", "Limit number of search results returned")
   .option("--history", "Search historical groups scanned from one-off backups")
   .action(handleGroups);
+
+groupsCmd
+  .command("communities")
+  .description(
+    "List communities you are part of with the member count from each community's announcement group record",
+  )
+  .option(
+    "-b, --backup <path>",
+    "Path to WhatsApp backup file (.crypt15, .crypt14, .crypt12, or decrypted SQLite .db)",
+  )
+  .option("-k, --key <key>", "Decryption key for encrypted backups")
+  .option(
+    "-m, --members",
+    "Show the community groups you are a part of under each community, with their member counts",
+    false,
+  )
+  .action(handleCommunities);
 
 groupsCmd
   .command("audit [id]")

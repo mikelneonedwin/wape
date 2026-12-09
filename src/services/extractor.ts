@@ -21,10 +21,65 @@ export interface GroupSummary {
   isStandalone?: boolean;
 }
 
+export interface CommunitySummary {
+  jidRowId: number;
+  jidString: string;
+  subject: string;
+  memberCount: number;
+}
+
 /**
  * Resolves the parent Community name for a given group chat based on its group_type,
  * direct node relationships, and participant containment in community announcement groups.
  */
+export async function fetchCommunities(
+  db: AppDatabase,
+): Promise<CommunitySummary[]> {
+  const rows = db.$client
+    .query<
+      {
+        jidRowId: number;
+        jidUser: string | null;
+        jidServer: string | null;
+        jidRawString: string | null;
+        subject: string | null;
+        memberCount: number;
+      },
+      []
+    >(
+      `SELECT
+         c.jid_row_id as jidRowId,
+         j.user as jidUser,
+         j.server as jidServer,
+         j.raw_string as jidRawString,
+         c.subject,
+         count(gpu._id) as memberCount
+       FROM chat c
+       LEFT JOIN jid j ON c.jid_row_id = j._id
+       LEFT JOIN group_participant_user gpu ON c.jid_row_id = gpu.group_jid_row_id
+       LEFT JOIN community_chat cc ON cc.chat_row_id = c._id
+       WHERE c.group_type = 3
+         AND c.subject IS NOT NULL AND c.subject != ''
+         AND (cc.closed IS NULL OR cc.closed = 0)
+       GROUP BY c.jid_row_id, j.user, j.server, j.raw_string, c.subject
+       ORDER BY memberCount DESC, c.subject COLLATE NOCASE ASC`,
+    )
+    .all();
+
+  return rows
+    .filter((row) => row.jidRowId !== null && row.subject)
+    .map((row) => ({
+      jidRowId: row.jidRowId,
+      jidString:
+        row.jidRawString ??
+        (row.jidUser && row.jidServer
+          ? `${row.jidUser}@${row.jidServer}`
+          : `${row.jidRowId}`),
+      subject: row.subject!.trim(),
+      memberCount: row.memberCount,
+    }));
+}
+
 export async function fetchAllGroups(db: AppDatabase): Promise<GroupSummary[]> {
   // 1. Query all group chats that have participants and a non-empty subject using raw SQL for maximum speed
   const groupRows = db.$client
