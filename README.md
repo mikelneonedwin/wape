@@ -225,6 +225,12 @@ wape groups --rank
 # Filter groups to a specific configured room
 wape groups --room <room-id>
 
+# List communities you are part of with each community's announcement-group member count
+wape groups communities
+
+# Also show the subgroups you are part of under each community
+wape groups communities --members
+
 # Search historical groups recorded from past scans
 wape groups --history "Design"
 wape groups --history --rank
