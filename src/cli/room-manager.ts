@@ -6,6 +6,7 @@ import {
   type GroupDemographics,
   type GroupSummary,
   type ResolvedRoomGroupItem,
+  type RoomGroupRank,
 } from "../services/extractor";
 import {
   getContactsForGroupJids,
@@ -791,6 +792,129 @@ export function printRoomAudit(
     );
   }
   console.log("=".repeat(75) + "\n");
+}
+
+export const ROOM_RANK_SORT_FIELDS = [
+  "acceptance-score",
+  "members",
+  "nigerian-count",
+  "nigerian-percent",
+  "new-members",
+  "join-rate",
+  "new-nigerian-count",
+  "new-nigerian-percent",
+  "unique-invite-links",
+  "messages-per-day",
+] as const;
+
+export type RoomRankSortField = (typeof ROOM_RANK_SORT_FIELDS)[number];
+
+function formatAcceptanceScore(score: number): string {
+  const formatted = score.toFixed(1);
+  if (score >= 7.5) return pc.bold(pc.green(formatted));
+  if (score >= 5) return pc.bold(pc.white(formatted));
+  if (score >= 3) return pc.bold(pc.yellow(formatted));
+  return pc.bold(pc.redBright(formatted));
+}
+
+function normalizeRankGroupName(name: string): string {
+  return name
+    .replace(/[\r\n]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function printRoomRank(
+  room: Room,
+  ranks: RoomGroupRank[],
+  days: number,
+  options: { sortBy?: RoomRankSortField; sortOrder?: "asc" | "desc" } = {},
+): void {
+  if (ranks.length === 0) {
+    console.log(pc.yellow(`\nNo active groups found in room '${room.id}'.\n`));
+    return;
+  }
+
+  console.log(
+    pc.cyan(`\nROOM RANK: ${room.id.toUpperCase()} (${ranks.length} groups)`),
+  );
+  const sortBy = options.sortBy ?? "acceptance-score";
+  const sortOrder = options.sortOrder ?? "desc";
+  const sortValues: Record<RoomRankSortField, (rank: RoomGroupRank) => number> =
+    {
+      "acceptance-score": (rank) => rank.acceptanceScore,
+      members: (rank) => rank.totalMembers,
+      "nigerian-count": (rank) => rank.nigerianCount,
+      "nigerian-percent": (rank) => rank.nigerianPercentage,
+      "new-members": (rank) => rank.newMembers,
+      "join-rate": (rank) => rank.joinRatePerDay,
+      "new-nigerian-count": (rank) => rank.newNigerianCount,
+      "new-nigerian-percent": (rank) => rank.newNigerianPercentage,
+      "unique-invite-links": (rank) => rank.uniqueInviteLinks,
+      "messages-per-day": (rank) => rank.messagesPerDay,
+    };
+  const sortedRanks = [...ranks].sort((a, b) => {
+    const difference = sortValues[sortBy](a) - sortValues[sortBy](b);
+    if (difference !== 0) return sortOrder === "asc" ? difference : -difference;
+    if (b.totalMembers !== a.totalMembers) {
+      return b.totalMembers - a.totalMembers;
+    }
+    return a.subject.localeCompare(b.subject, undefined, {
+      sensitivity: "base",
+    });
+  });
+  const columns = [
+    "Group",
+    "Members",
+    "Nigerian",
+    `Joined/${days}d`,
+    "New Nigerian",
+    "Unique Invites",
+    "Msgs/day",
+    "Score",
+  ];
+  const rows = sortedRanks.map((rank) => ({
+    Group: normalizeRankGroupName(rank.subject),
+    Members: rank.totalMembers,
+    Nigerian: `${rank.nigerianCount} (${rank.nigerianPercentage.toFixed(1)}%)`,
+    [`Joined/${days}d`]: `${rank.newMembers} (${rank.joinRatePerDay.toFixed(2)} / day)`,
+    "New Nigerian": `${rank.newNigerianCount} (${rank.newNigerianPercentage.toFixed(1)}%)`,
+    "Unique Invites": rank.uniqueInviteLinks,
+    "Msgs/day": rank.messagesPerDay.toFixed(2),
+    Score: formatAcceptanceScore(rank.acceptanceScore),
+  }));
+  const width = process.stdout.columns ?? 80;
+  const ansiPattern = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+  const stripAnsi = (value: string) => value.replace(ansiPattern, "");
+  const cellWidth = (value: string | number) =>
+    Array.from(stripAnsi(String(value))).length;
+  const fixedWidth = columns
+    .slice(1)
+    .reduce(
+      (total, column) =>
+        total +
+        Math.max(
+          column.length,
+          ...rows.map((row) =>
+            cellWidth(String(row[column as keyof typeof row] ?? "")),
+          ),
+        ),
+      0,
+    );
+  const indexWidth = String(rows.length - 1).length;
+  const bordersAndPadding = 4 * (columns.length + 1) + 1;
+  const groupWidth = Math.max(
+    8,
+    width - fixedWidth - indexWidth - bordersAndPadding,
+  );
+  const truncate = (name: string) => {
+    const chars = Array.from(name);
+    return chars.length <= groupWidth
+      ? name
+      : `${chars.slice(0, Math.max(1, groupWidth - 1)).join("")}…`;
+  };
+
+  console.table(rows.map((row) => ({ ...row, Group: truncate(row.Group) })));
 }
 
 export function printExitableAudit(

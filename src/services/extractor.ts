@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import type { AppDatabase } from "../db";
-import { groupParticipantUsers, jids } from "../db/schema";
+import { jids } from "../db/schema";
 import {
   normalizeNigerianPhoneNumber,
   normalizeOwnerPhoneNumber,
@@ -81,7 +81,7 @@ export async function fetchCommunities(
 }
 
 export async function fetchAllGroups(db: AppDatabase): Promise<GroupSummary[]> {
-  // 1. Query all group chats that have participants and a non-empty subject using raw SQL for maximum speed
+  // 1. Query group chats and JIDs directly without scanning/joining all participant rows
   const groupRows = db.$client
     .query<
       {
@@ -91,7 +91,6 @@ export async function fetchAllGroups(db: AppDatabase): Promise<GroupSummary[]> {
         jidRawString: string | null;
         subject: string | null;
         groupType: number | null;
-        participantCount: number;
       },
       []
     >(
@@ -101,14 +100,10 @@ export async function fetchAllGroups(db: AppDatabase): Promise<GroupSummary[]> {
          j.server as jidServer,
          j.raw_string as jidRawString,
          c.subject,
-         c.group_type as groupType,
-         count(gpu._id) as participantCount
+         c.group_type as groupType
        FROM chat c
-       INNER JOIN group_participant_user gpu ON c.jid_row_id = gpu.group_jid_row_id
        LEFT JOIN jid j ON c.jid_row_id = j._id
-       WHERE c.subject IS NOT NULL AND c.subject != ''
-       GROUP BY c.jid_row_id, j.user, j.server, j.raw_string, c.subject, c.group_type
-       ORDER BY c.subject COLLATE NOCASE ASC`,
+       WHERE c.subject IS NOT NULL AND c.subject != ''`,
     )
     .all();
 
@@ -259,13 +254,13 @@ export async function fetchAllGroups(db: AppDatabase): Promise<GroupSummary[]> {
     }
   }
 
-  // 5. Batch query participant memberships to determine community containment & total counts
-  const allParticipantRows = await db
-    .select({
-      groupJidRowId: groupParticipantUsers.groupJidRowId,
-      userJidRowId: groupParticipantUsers.userJidRowId,
-    })
-    .from(groupParticipantUsers);
+  // 5. Batch query participant memberships with raw SQL to determine counts & community containment
+  const allParticipantRows = db.$client
+    .query<{ groupJidRowId: number; userJidRowId: number }, []>(
+      `SELECT group_jid_row_id as groupJidRowId, user_jid_row_id as userJidRowId
+       FROM group_participant_user`,
+    )
+    .all();
 
   const groupParticipantsMap = new Map<number, number[]>();
   const communityParticipantsMap = new Map<string, Set<number>>();
@@ -299,7 +294,8 @@ export async function fetchAllGroups(db: AppDatabase): Promise<GroupSummary[]> {
   const validGroups: GroupSummary[] = [];
 
   for (const g of groupRows) {
-    if (g.jidRowId === null || !g.subject || g.participantCount <= 0) {
+    const participantCount = groupParticipantsMap.get(g.jidRowId)?.length ?? 0;
+    if (g.jidRowId === null || !g.subject || participantCount <= 0) {
       continue;
     }
 
@@ -373,7 +369,7 @@ export async function fetchAllGroups(db: AppDatabase): Promise<GroupSummary[]> {
       subject: cleanSubject,
       groupType,
       communityName,
-      participantCount: g.participantCount,
+      participantCount,
       isCommunityRoot,
       isAnnouncement,
       isSubgroup,
@@ -1178,6 +1174,313 @@ export interface GroupDemographics {
   isAnnouncement?: boolean;
   isSubgroup?: boolean;
   isStandalone?: boolean;
+}
+
+export interface RoomGroupRank {
+  groupJidRowId: number;
+  subject: string;
+  totalMembers: number;
+  nigerianCount: number;
+  nigerianPercentage: number;
+  newMembers: number;
+  joinRatePerDay: number;
+  newNigerianCount: number;
+  newNigerianPercentage: number;
+  uniqueInviteLinks: number;
+  messagesPerDay: number;
+  acceptanceScore: number;
+}
+
+export async function rankRoomGroups(
+  db: AppDatabase,
+  groups: {
+    jidRowId: number;
+    subject: string;
+  }[],
+  days = 30,
+  nowMs = Date.now(),
+): Promise<RoomGroupRank[]> {
+  if (groups.length === 0) return [];
+
+  const windowDays = Math.max(1, days);
+  const nowSeconds = nowMs / 1000;
+  const cutoffSeconds = nowSeconds - windowDays * 24 * 60 * 60;
+  const groupJidRowIds = groups.map((group) => group.jidRowId);
+  const placeholders = groupJidRowIds.map(() => "?").join(",");
+  const query = `
+    SELECT
+      gpu.group_jid_row_id as groupJidRowId,
+      gpu.add_timestamp as addTimestamp,
+      COALESCE(
+        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
+        CASE WHEN pj.server = 's.whatsapp.net' THEN pj.user END
+      ) as phone
+    FROM group_participant_user gpu
+    LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+    LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
+    LEFT JOIN jid pj ON jm.jid_row_id = pj._id
+    WHERE gpu.group_jid_row_id IN (${placeholders})
+  `;
+
+  let rows: {
+    groupJidRowId: number;
+    addTimestamp: number | null;
+    phone: string | null;
+  }[] = [];
+
+  try {
+    rows = db.$client.query(query).all(...groupJidRowIds) as typeof rows;
+  } catch {
+    const fallbackQuery = `
+      SELECT
+        gpu.group_jid_row_id as groupJidRowId,
+        gpu.add_timestamp as addTimestamp,
+        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone
+      FROM group_participant_user gpu
+      LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+      WHERE gpu.group_jid_row_id IN (${placeholders})
+    `;
+    rows = db.$client
+      .query(fallbackQuery)
+      .all(...groupJidRowIds) as typeof rows;
+  }
+
+  const stats = new Map<
+    number,
+    {
+      totalMembers: number;
+      nigerianCount: number;
+      newMembers: number;
+      newNigerianCount: number;
+    }
+  >();
+
+  for (const group of groups) {
+    stats.set(group.jidRowId, {
+      totalMembers: 0,
+      nigerianCount: 0,
+      newMembers: 0,
+      newNigerianCount: 0,
+    });
+  }
+
+  for (const row of rows) {
+    const groupStats = stats.get(row.groupJidRowId);
+    if (!groupStats) continue;
+
+    groupStats.totalMembers++;
+    const isNigerian =
+      row.phone !== null && normalizeNigerianPhoneNumber(row.phone) !== null;
+    if (isNigerian) groupStats.nigerianCount++;
+
+    if (row.addTimestamp !== null) {
+      const timestampSeconds =
+        row.addTimestamp > 1000000000000
+          ? row.addTimestamp / 1000
+          : row.addTimestamp;
+      if (timestampSeconds >= cutoffSeconds && timestampSeconds <= nowSeconds) {
+        groupStats.newMembers++;
+        if (isNigerian) groupStats.newNigerianCount++;
+      }
+    }
+  }
+
+  const inviteLinksByGroup = new Map<number, Set<string>>();
+  const messagesByGroup = new Map<number, number>();
+  const inviteRegex = /(?:https?:\/\/)?chat\.whatsapp\.com\/([a-zA-Z0-9_-]+)/gi;
+  const collectInvites = (groupJidRowId: number, textData: string | null) => {
+    if (!textData) return;
+    inviteRegex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = inviteRegex.exec(textData)) !== null) {
+      if (!match[1]) continue;
+      let links = inviteLinksByGroup.get(groupJidRowId);
+      if (!links) {
+        links = new Set();
+        inviteLinksByGroup.set(groupJidRowId, links);
+      }
+      links.add(match[1]);
+    }
+  };
+
+  try {
+    const combinedRows = db.$client
+      .query(
+        `
+      SELECT
+        c.jid_row_id as groupJidRowId,
+        SUM(
+          CASE
+            WHEN (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?
+             AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?
+            THEN 1 ELSE 0
+          END
+        ) as messageCount,
+        GROUP_CONCAT(CASE WHEN m.text_data LIKE '%chat.whatsapp.com%' THEN m.text_data END, char(10)) as inviteTexts
+      FROM message m
+      INNER JOIN chat c ON m.chat_row_id = c._id
+      WHERE c.jid_row_id IN (${placeholders})
+      GROUP BY c.jid_row_id
+    `,
+      )
+      .all(cutoffSeconds, nowSeconds, ...groupJidRowIds) as {
+      groupJidRowId: number;
+      messageCount: number;
+      inviteTexts: string | null;
+    }[];
+    for (const row of combinedRows) {
+      messagesByGroup.set(row.groupJidRowId, row.messageCount ?? 0);
+      collectInvites(row.groupJidRowId, row.inviteTexts);
+    }
+  } catch {
+    try {
+      const inviteMessages = db.$client
+        .query(
+          `
+        SELECT c.jid_row_id as groupJidRowId, m.text_data as textData
+        FROM message m
+        INNER JOIN chat c ON m.chat_row_id = c._id
+        WHERE c.jid_row_id IN (${placeholders})
+          AND m.text_data LIKE '%chat.whatsapp.com%'
+      `,
+        )
+        .all(...groupJidRowIds) as {
+        groupJidRowId: number;
+        textData: string | null;
+      }[];
+      for (const message of inviteMessages) {
+        collectInvites(message.groupJidRowId, message.textData);
+      }
+    } catch {
+      // Leave message & invite counts at zero for backups without chat message tables.
+    }
+  }
+
+  const ranked = groups.map((group) => {
+    const groupStats = stats.get(group.jidRowId)!;
+    const nigerianPercentage =
+      groupStats.totalMembers > 0
+        ? Number(
+            (
+              (groupStats.nigerianCount / groupStats.totalMembers) *
+              100
+            ).toFixed(1),
+          )
+        : 0;
+    const newNigerianPercentage =
+      groupStats.newMembers > 0
+        ? Number(
+            (
+              (groupStats.newNigerianCount / groupStats.newMembers) *
+              100
+            ).toFixed(1),
+          )
+        : 0;
+
+    return {
+      groupJidRowId: group.jidRowId,
+      subject: group.subject,
+      totalMembers: groupStats.totalMembers,
+      nigerianCount: groupStats.nigerianCount,
+      nigerianPercentage,
+      newMembers: groupStats.newMembers,
+      joinRatePerDay: Number((groupStats.newMembers / windowDays).toFixed(2)),
+      newNigerianCount: groupStats.newNigerianCount,
+      newNigerianPercentage,
+      uniqueInviteLinks: inviteLinksByGroup.get(group.jidRowId)?.size ?? 0,
+      messagesPerDay: Number(
+        ((messagesByGroup.get(group.jidRowId) ?? 0) / windowDays).toFixed(2),
+      ),
+      acceptanceScore: 0,
+    };
+  });
+  const nigerianCountRef = Math.max(
+    100,
+    ...ranked.map((rank) => rank.nigerianCount),
+  );
+  const newNigeriansPerDayRef = Math.max(
+    3,
+    ...ranked.map((rank) => rank.newNigerianCount / windowDays),
+  );
+  const messagesPerDayRef = Math.max(
+    10,
+    ...ranked.map((rank) => rank.messagesPerDay),
+  );
+  const invitesRef = Math.max(
+    5,
+    ...ranked.map((rank) => rank.uniqueInviteLinks),
+  );
+  const newMembersConfidencePrior = Math.max(5, Math.min(25, windowDays * 0.7));
+  const membersConfidencePrior = 25;
+
+  // Score out of 10 tailored to WAPE's goal of adding clean Nigerian contacts:
+  // 2.8 Audience purity (Bayesian-damped Nigerian %, exponent 1.25)
+  // 2.2 Nigerian contact yield (sub-linear vs room/floor max)
+  // 2.0 Recent Nigerian join rate (sub-linear vs room/floor max)
+  // 1.5 Incoming Nigerian purity (Bayesian-damped new Nigerian %)
+  // 1.0 Group activity (log-scaled messages/day, gated by Nigerian ratio)
+  // 0.5 Group discovery potential (log-scaled unique invites, gated by Nigerian ratio)
+  for (const rank of ranked) {
+    if (rank.totalMembers <= 0 || rank.nigerianCount <= 0) {
+      rank.acceptanceScore = 0;
+      continue;
+    }
+
+    const nigerianRatio = Math.min(
+      1,
+      Math.max(0, rank.nigerianCount / rank.totalMembers),
+    );
+    const newNigerianRatio =
+      rank.newMembers > 0
+        ? Math.min(1, Math.max(0, rank.newNigerianCount / rank.newMembers))
+        : 0;
+    const purityConfidence =
+      rank.totalMembers / (rank.totalMembers + membersConfidencePrior);
+    const newPurityConfidence =
+      rank.newMembers > 0
+        ? rank.newMembers / (rank.newMembers + newMembersConfidencePrior)
+        : 0;
+    const nigerianYield = Math.pow(
+      Math.max(0, rank.nigerianCount) / nigerianCountRef,
+      0.7,
+    );
+    const newNigerianRate = Math.pow(
+      Math.max(0, rank.newNigerianCount / windowDays) / newNigeriansPerDayRef,
+      0.65,
+    );
+    const activitySignal =
+      (Math.log1p(Math.max(0, rank.messagesPerDay)) /
+        Math.log1p(messagesPerDayRef)) *
+      nigerianRatio;
+    const inviteSignal =
+      (Math.log1p(Math.max(0, rank.uniqueInviteLinks)) /
+        Math.log1p(invitesRef)) *
+      nigerianRatio;
+
+    const rawScore =
+      Math.pow(nigerianRatio, 1.25) * purityConfidence * 2.8 +
+      nigerianYield * 2.2 +
+      newNigerianRate * 2.0 +
+      Math.pow(newNigerianRatio, 1.25) * newPurityConfidence * 1.5 +
+      activitySignal * 1.0 +
+      inviteSignal * 0.5;
+
+    rank.acceptanceScore = Number.isFinite(rawScore)
+      ? Number(Math.min(10, Math.max(0, rawScore)).toFixed(1))
+      : 0;
+  }
+
+  return ranked.sort((a, b) => {
+    if (b.acceptanceScore !== a.acceptanceScore) {
+      return b.acceptanceScore - a.acceptanceScore;
+    }
+    if (b.totalMembers !== a.totalMembers) {
+      return b.totalMembers - a.totalMembers;
+    }
+    return a.subject.localeCompare(b.subject, undefined, {
+      sensitivity: "base",
+    });
+  });
 }
 
 /**
