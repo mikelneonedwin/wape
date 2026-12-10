@@ -204,9 +204,29 @@ wape rooms rename <oldId> <newId>
 # Delete one or more rooms by ID
 wape rooms delete <id> [id2...]
 
+# Rank all groups in a room by acceptance score, demographics, join growth, and activity
+wape rooms rank <id>
+
+# Change the join-growth and message-rate window from 30 days to 7 days
+wape rooms rank <id> --days 7
+
+# Sort by Nigerian percentage, lowest to highest
+wape rooms rank <id> --sort-by nigerian-percent --sort-order asc
+
+# Sort by join rate, highest to lowest
+wape rooms rank <id> --sort-by join-rate --sort-order desc
+
+# Sort by distinct invite links shared in each group's messages
+wape rooms rank <id> --sort-by unique-invite-links
+
+# Sort by daily message frequency
+wape rooms rank <id> --sort-by messages-per-day
+
 # Print the contact list name for a room
 wape rooms path <id>
 ```
+
+The table's `Score` column computes a 0.0 to 10.0 acceptance score tailored to growing clean Nigerian contacts: `2.8` confidence-adjusted Nigerian %, `2.2` Nigerian member yield, `2.0` recent Nigerian join rate, `1.5` confidence-adjusted new Nigerian %, `1.0` Nigerian-weighted message frequency (log-scaled), and `0.5` Nigerian-weighted unique invite links (log-scaled). Scores are color-coded in bold green (>= 7.5, first-class keepers), bold white (5.0 to 7.4, productive), bold yellow (3.0 to 4.9, low-yield probation), or bold light red (< 3.0, leave). `Unique Invites` counts distinct WhatsApp group invite links found in each group's messages, and `Msgs/day` reports daily message volume over the `--days` window. `--sort-by` accepts `acceptance-score`, `members`, `nigerian-count`, `nigerian-percent`, `new-members`, `join-rate`, `new-nigerian-count`, `new-nigerian-percent`, `unique-invite-links`, and `messages-per-day`. Sorting defaults to `acceptance-score` descending; `--sort-order` accepts `asc` or `desc`.
 
 ---
 

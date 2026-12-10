@@ -18,6 +18,7 @@ import {
   fetchAllGroups,
   fetchCommunities,
   getExitedGroupJids,
+  rankRoomGroups,
   resolveRoomGroups,
   type GroupSummary,
 } from "../services/extractor";
@@ -59,8 +60,10 @@ import {
   printRoomAudit,
   printRoomDetail,
   printRoomGroups,
+  printRoomRank,
   printRoomsTable,
   removeGroupsFromRoomInteractive,
+  ROOM_RANK_SORT_FIELDS,
 } from "./room-manager";
 import {
   ignoreAuditItemsInteractive,
@@ -1880,6 +1883,136 @@ roomCmd
       process.exit(1);
     }
   });
+
+roomCmd
+  .command("rank [id]")
+  .description(
+    "Rank a room's groups by acceptance score, Nigerian demographics, join growth, and activity",
+  )
+  .option(
+    "-d, --days <number>",
+    "Count joins and messages within this many recent days (default: 30)",
+    "30",
+  )
+  .option(
+    "-s, --sort-by <field>",
+    "Sort by acceptance-score, members, nigerian-count, nigerian-percent, new-members, join-rate, new-nigerian-count, new-nigerian-percent, unique-invite-links, or messages-per-day (default: acceptance-score)",
+    "acceptance-score",
+  )
+  .option(
+    "-o, --sort-order <order>",
+    "Sort ascending or descending (default: desc)",
+    "desc",
+  )
+  .option(
+    "-b, --backup <path>",
+    "Path to WhatsApp backup file (.crypt15, .crypt14, .crypt12, or decrypted SQLite .db)",
+  )
+  .option("-k, --key <key>", "Decryption key for encrypted backups")
+  .action(
+    async (
+      id?: string,
+      options?: {
+        days?: string;
+        sortBy?: string;
+        sortOrder?: string;
+        backup?: string;
+        key?: string;
+      },
+    ) => {
+      try {
+        const rooms = getRooms();
+        if (rooms.length === 0) {
+          console.log(
+            pc.yellow(
+              "\nNo rooms found. Use 'wape rooms new <id>' to create one.\n",
+            ),
+          );
+          return;
+        }
+
+        let room: Room | null = null;
+        if (id) {
+          room = getRoomById(id);
+          if (!room) {
+            console.error(
+              pc.red(
+                `\n❌ Error: Room '${id}' not found. Use 'wape rooms list' to see all rooms.\n`,
+              ),
+            );
+            process.exit(1);
+          }
+        } else {
+          const pickedRoomId = await select<string>({
+            message: "Select room to rank:",
+            choices: rooms.map((item) => {
+              const count = (item.groupIds ?? item.groupJidRowIds ?? []).length;
+              return {
+                name: `${item.id} ${pc.dim(`(${count} groups)`)}`,
+                value: item.id,
+              };
+            }),
+          });
+          room = getRoomById(pickedRoomId);
+        }
+
+        if (!room) return;
+
+        const days = options?.days !== undefined ? Number(options.days) : 30;
+        if (!Number.isInteger(days) || days <= 0) {
+          console.error(
+            pc.red("\n❌ Error: --days must be a positive integer.\n"),
+          );
+          process.exit(1);
+        }
+
+        const requestedSortBy = options?.sortBy ?? "acceptance-score";
+        const sortBy = ROOM_RANK_SORT_FIELDS.find(
+          (field) => field === requestedSortBy,
+        );
+        if (!sortBy) {
+          console.error(
+            pc.red(
+              `\n❌ Error: --sort-by must be one of: ${ROOM_RANK_SORT_FIELDS.join(", ")}.\n`,
+            ),
+          );
+          process.exit(1);
+        }
+
+        const requestedSortOrder = options?.sortOrder ?? "desc";
+        if (requestedSortOrder !== "asc" && requestedSortOrder !== "desc") {
+          console.error(
+            pc.red("\n❌ Error: --sort-order must be 'asc' or 'desc'.\n"),
+          );
+          process.exit(1);
+        }
+        const sortOrder: "asc" | "desc" = requestedSortOrder;
+
+        const { db, groups } = await loadDbAndGroups(
+          options?.backup,
+          options?.key,
+        );
+        const resolved = resolveRoomGroups(room, groups);
+        const activeJids = new Set(
+          resolved.resolvedItems
+            .filter((item) => !item.isMissing && item.resolvedJidRowId !== null)
+            .map((item) => item.resolvedJidRowId!),
+        );
+        const roomGroups = groups.filter((group) =>
+          activeJids.has(group.jidRowId),
+        );
+        const ranks = await rankRoomGroups(db, roomGroups, days);
+        printRoomRank(room, ranks, days, { sortBy, sortOrder });
+      } catch (error) {
+        console.error(
+          pc.red(
+            `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
+          ),
+        );
+        process.exit(1);
+      }
+    },
+  );
 
 async function executeRoomAudit(
   id?: string,

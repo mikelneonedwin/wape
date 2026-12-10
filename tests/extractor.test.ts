@@ -1262,6 +1262,206 @@ describe("Group and Community Extractor", () => {
     expect(customAudit[0]?.isFlagged).toBe(true); // 25% > 20%
   });
 
+  it("ranks room groups by members and calculates recent Nigerian join growth", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+    sqlite.run(`
+      INSERT INTO jid (_id, user, server) VALUES
+        (1, '2348011111111', 's.whatsapp.net'),
+        (2, '2348022222222', 's.whatsapp.net'),
+        (3, '14155552671', 's.whatsapp.net');
+    `);
+
+    const nowSeconds = 1_800_000_000;
+    const recentSeconds = nowSeconds - 10 * 24 * 60 * 60;
+    const oldSeconds = nowSeconds - 60 * 24 * 60 * 60;
+    sqlite.run(`
+      INSERT INTO group_participant_user
+        (group_jid_row_id, user_jid_row_id, add_timestamp)
+      VALUES
+        (101, 1, ${recentSeconds}),
+        (101, 2, ${oldSeconds}),
+        (101, 3, ${recentSeconds}),
+        (102, 1, ${oldSeconds}),
+        (102, 2, ${oldSeconds});
+    `);
+    sqlite.run(`
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (201, 101, 'Larger Group', 0),
+        (202, 102, 'Smaller Group', 0);
+      INSERT INTO message (_id, chat_row_id, text_data, timestamp) VALUES
+        (1, 201, 'Join: https://chat.whatsapp.com/SharedLink', ${recentSeconds * 1000}),
+        (2, 201, 'Again: https://chat.whatsapp.com/SharedLink', ${recentSeconds * 1000}),
+        (3, 201, 'Also: https://chat.whatsapp.com/OtherLink', ${oldSeconds * 1000}),
+        (4, 202, 'Join: https://chat.whatsapp.com/SharedLink', ${recentSeconds * 1000});
+    `);
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 102, subject: "Smaller Group" },
+        { jidRowId: 101, subject: "Larger Group" },
+      ],
+      30,
+      nowSeconds * 1000,
+    );
+
+    expect(ranks.map((rank) => rank.subject)).toEqual([
+      "Larger Group",
+      "Smaller Group",
+    ]);
+    expect(ranks[0]?.totalMembers).toBe(3);
+    expect(ranks[0]?.nigerianCount).toBe(2);
+    expect(ranks[0]?.nigerianPercentage).toBe(66.7);
+    expect(ranks[0]?.newMembers).toBe(2);
+    expect(ranks[0]?.joinRatePerDay).toBe(0.07);
+    expect(ranks[0]?.newNigerianCount).toBe(1);
+    expect(ranks[0]?.newNigerianPercentage).toBe(50);
+    expect(ranks[0]?.uniqueInviteLinks).toBe(2);
+    expect(ranks[0]?.messagesPerDay).toBe(0.07);
+    expect(ranks[0]?.acceptanceScore).toBe(0.7);
+    expect(ranks[1]?.uniqueInviteLinks).toBe(1);
+    expect(ranks[1]?.messagesPerDay).toBe(0.03);
+    expect(ranks[1]?.acceptanceScore).toBe(0.6);
+  });
+
+  it("handles scoring edge cases for tiny groups, large non-Nigerian groups, and stagnant rooms", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+
+    const nowSeconds = 1_800_000_000;
+    const recentSeconds = nowSeconds - 5 * 24 * 60 * 60;
+    const oldSeconds = nowSeconds - 60 * 24 * 60 * 60;
+
+    // JIDs 1..150 Nigerian, 151..350 non-Nigerian
+    const jidValues: string[] = [];
+    for (let i = 1; i <= 150; i++) {
+      jidValues.push(
+        `(${i}, '23480${String(i).padStart(8, "0")}', 's.whatsapp.net')`,
+      );
+    }
+    for (let i = 151; i <= 350; i++) {
+      jidValues.push(
+        `(${i}, '14155${String(i).padStart(6, "0")}', 's.whatsapp.net')`,
+      );
+    }
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server) VALUES ${jidValues.join(",")};`,
+    );
+
+    sqlite.run(`
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (1, 1001, 'Elite Active', 0),
+        (2, 1002, 'Stagnant Pool', 0),
+        (3, 1003, 'Tiny 2-Member', 0),
+        (4, 1004, 'Huge Non-NG Spam', 0),
+        (5, 1005, 'Zero Members', 0);
+    `);
+
+    const participantValues: string[] = [];
+    // 1001: 120 Nigerian (80 recent), 5 non-Nigerian -> high purity, strong growth
+    for (let i = 1; i <= 120; i++) {
+      participantValues.push(
+        `(1001, ${i}, ${i <= 80 ? recentSeconds : oldSeconds})`,
+      );
+    }
+    for (let i = 151; i <= 155; i++) {
+      participantValues.push(`(1001, ${i}, ${oldSeconds})`);
+    }
+    // 1002: 120 Nigerian (only 2 recent), 5 non-Nigerian -> stagnant
+    for (let i = 1; i <= 120; i++) {
+      participantValues.push(
+        `(1002, ${i}, ${i <= 2 ? recentSeconds : oldSeconds})`,
+      );
+    }
+    for (let i = 151; i <= 155; i++) {
+      participantValues.push(`(1002, ${i}, ${oldSeconds})`);
+    }
+    // 1003: 2 Nigerian, both recent -> tiny sample size
+    participantValues.push(
+      `(1003, 1, ${recentSeconds})`,
+      `(1003, 2, ${recentSeconds})`,
+    );
+    // 1004: 20 Nigerian, 200 non-Nigerian -> mostly non-Nigerian
+    for (let i = 1; i <= 20; i++) {
+      participantValues.push(`(1004, ${i}, ${recentSeconds})`);
+    }
+    for (let i = 151; i <= 350; i++) {
+      participantValues.push(`(1004, ${i}, ${recentSeconds})`);
+    }
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id, add_timestamp) VALUES ${participantValues.join(",")};`,
+    );
+
+    const messageValues: string[] = [];
+    for (let i = 1; i <= 60; i++) {
+      messageValues.push(`(1, 'hello ${i}', ${recentSeconds * 1000})`);
+      messageValues.push(`(2, 'hello ${i}', ${recentSeconds * 1000})`);
+    }
+    for (let i = 1; i <= 300; i++) {
+      messageValues.push(
+        `(4, 'spam https://chat.whatsapp.com/Code${i}', ${recentSeconds * 1000})`,
+      );
+    }
+    messageValues.push(
+      `(5, 'ghost https://chat.whatsapp.com/Ghost', ${recentSeconds * 1000})`,
+    );
+    sqlite.run(
+      `INSERT INTO message (chat_row_id, text_data, timestamp) VALUES ${messageValues.join(",")};`,
+    );
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 1005, subject: "Zero Members" },
+        { jidRowId: 1003, subject: "Tiny 2-Member" },
+        { jidRowId: 1004, subject: "Huge Non-NG Spam" },
+        { jidRowId: 1002, subject: "Stagnant Pool" },
+        { jidRowId: 1001, subject: "Elite Active" },
+      ],
+      30,
+      nowSeconds * 1000,
+    );
+
+    expect(ranks.map((r) => r.subject)).toEqual([
+      "Elite Active",
+      "Stagnant Pool",
+      "Huge Non-NG Spam",
+      "Tiny 2-Member",
+      "Zero Members",
+    ]);
+    expect(ranks[0]!.acceptanceScore).toBeGreaterThanOrEqual(7.0);
+    expect(ranks[1]!.acceptanceScore).toBeGreaterThanOrEqual(4.0);
+    expect(ranks[1]!.acceptanceScore).toBeLessThan(7.0);
+    expect(ranks[2]!.acceptanceScore).toBeLessThan(3.0);
+    expect(ranks[3]!.acceptanceScore).toBeLessThan(1.0);
+    expect(ranks[4]!.acceptanceScore).toBe(0);
+  });
+
   it("filters out exited groups from demographic audit", async () => {
     const { Database } = await import("bun:sqlite");
     const { drizzle } = await import("drizzle-orm/bun-sqlite");
@@ -2201,6 +2401,182 @@ describe("Chat Exporter & Search Service", () => {
       );
     } finally {
       console.log = origLog;
+    }
+  });
+
+  it("prints room rank data with console.table columns", async () => {
+    const { printRoomRank } = await import("../src/cli/room-manager");
+    const logs: string[] = [];
+    const originalLog = console.log;
+    const originalTable = console.table;
+    const originalColumns = process.stdout.columns;
+    Object.defineProperty(process.stdout, "columns", {
+      configurable: true,
+      value: 60,
+    });
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    console.table = (data: unknown) => {
+      logs.push(JSON.stringify(data));
+    };
+
+    try {
+      printRoomRank(
+        {
+          id: "test",
+          groupNames: [],
+          createdAt: 0,
+          updatedAt: 0,
+        },
+        [
+          {
+            groupJidRowId: 1,
+            subject:
+              "A very long\ngroup\r\nname that must be shortened to fit the terminal",
+            totalMembers: 1234,
+            nigerianCount: 900,
+            nigerianPercentage: 72.9,
+            newMembers: 123,
+            joinRatePerDay: 4.1,
+            newNigerianCount: 100,
+            newNigerianPercentage: 81.3,
+            uniqueInviteLinks: 3,
+            messagesPerDay: 12.5,
+            acceptanceScore: 8.4,
+          },
+        ],
+        30,
+      );
+
+      expect(logs.join("\n")).toContain("ROOM RANK: TEST");
+      expect(logs.join("\n")).toContain("A very …");
+      expect(logs.join("\n")).not.toContain("\nname that must be shortened");
+      expect(logs.join("\n")).not.toContain(
+        "A very long group name that must be shortened to fit the terminal",
+      );
+      expect(logs.join("\n")).toContain("Joined/30d");
+      expect(logs.join("\n")).toContain("New Nigerian");
+      expect(logs.join("\n")).toContain("1234");
+      expect(logs.join("\n")).toContain("900 (72.9%)");
+      expect(logs.join("\n")).toContain('"Unique Invites":3');
+      expect(logs.join("\n")).toContain('"Msgs/day":"12.50"');
+      expect(logs.join("\n")).toContain("8.4");
+      expect(logs.join("\n")).not.toContain("\u001b[37m8.4");
+    } finally {
+      console.log = originalLog;
+      console.table = originalTable;
+      Object.defineProperty(process.stdout, "columns", {
+        configurable: true,
+        value: originalColumns,
+      });
+    }
+  });
+
+  it("sorts room rank rows by a selected numeric metric and direction", async () => {
+    const { printRoomRank } = await import("../src/cli/room-manager");
+    const logs: string[] = [];
+    const originalLog = console.log;
+    const originalTable = console.table;
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    console.table = (data: unknown) => {
+      logs.push(JSON.stringify(data));
+    };
+
+    try {
+      printRoomRank(
+        {
+          id: "test",
+          groupNames: [],
+          createdAt: 0,
+          updatedAt: 0,
+        },
+        [
+          {
+            groupJidRowId: 1,
+            subject: "HighPct",
+            totalMembers: 100,
+            nigerianCount: 80,
+            nigerianPercentage: 80,
+            newMembers: 10,
+            joinRatePerDay: 1,
+            newNigerianCount: 8,
+            newNigerianPercentage: 80,
+            uniqueInviteLinks: 3,
+            messagesPerDay: 5,
+            acceptanceScore: 8.2,
+          },
+          {
+            groupJidRowId: 2,
+            subject: "LowPct",
+            totalMembers: 50,
+            nigerianCount: 10,
+            nigerianPercentage: 20,
+            newMembers: 5,
+            joinRatePerDay: 0.5,
+            newNigerianCount: 1,
+            newNigerianPercentage: 20,
+            uniqueInviteLinks: 1,
+            messagesPerDay: 1,
+            acceptanceScore: 3.1,
+          },
+        ],
+        10,
+        { sortBy: "new-nigerian-percent", sortOrder: "asc" },
+      );
+
+      const table = logs.at(-1) ?? "";
+      expect(table.indexOf("LowPct")).toBeLessThan(table.indexOf("HighPct"));
+
+      logs.length = 0;
+      printRoomRank(
+        {
+          id: "test",
+          groupNames: [],
+          createdAt: 0,
+          updatedAt: 0,
+        },
+        [
+          {
+            groupJidRowId: 2,
+            subject: "LowScore",
+            totalMembers: 500,
+            nigerianCount: 10,
+            nigerianPercentage: 2,
+            newMembers: 5,
+            joinRatePerDay: 0.5,
+            newNigerianCount: 1,
+            newNigerianPercentage: 20,
+            uniqueInviteLinks: 1,
+            messagesPerDay: 1,
+            acceptanceScore: 2.5,
+          },
+          {
+            groupJidRowId: 1,
+            subject: "HighScore",
+            totalMembers: 100,
+            nigerianCount: 80,
+            nigerianPercentage: 80,
+            newMembers: 10,
+            joinRatePerDay: 1,
+            newNigerianCount: 8,
+            newNigerianPercentage: 80,
+            uniqueInviteLinks: 3,
+            messagesPerDay: 5,
+            acceptanceScore: 8.2,
+          },
+        ],
+        10,
+      );
+      const defaultTable = logs.at(-1) ?? "";
+      expect(defaultTable.indexOf("HighScore")).toBeLessThan(
+        defaultTable.indexOf("LowScore"),
+      );
+    } finally {
+      console.log = originalLog;
+      console.table = originalTable;
     }
   });
 

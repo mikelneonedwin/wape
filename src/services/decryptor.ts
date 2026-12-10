@@ -1,6 +1,6 @@
 import { input } from "@inquirer/prompts";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createDecipheriv, createHash, createHmac } from "node:crypto";
 import {
   existsSync,
   openSync,
@@ -8,9 +8,15 @@ import {
   closeSync,
   statSync,
   readdirSync,
+  createReadStream,
+  createWriteStream,
+  renameSync,
+  unlinkSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { createInflate } from "node:zlib";
 import pc from "picocolors";
 import {
   getAppConfig,
@@ -84,6 +90,168 @@ export function discoverMsgstoreBackups(): string[] {
   );
 
   return sorted.map((item) => item.path);
+}
+
+function readVarint(
+  buf: Buffer,
+  offset: number,
+): { value: number; next: number } | null {
+  let value = 0;
+  let shift = 0;
+  let pos = offset;
+  while (pos < buf.length) {
+    const byte = buf[pos++]!;
+    value += (byte & 0x7f) * 2 ** shift;
+    if ((byte & 0x80) === 0) return { value, next: pos };
+    shift += 7;
+    if (shift > 28) return null;
+  }
+  return null;
+}
+
+function parseCrypt15IvFromProtobuf(protobuf: Buffer): Buffer | null {
+  let pos = 0;
+  while (pos < protobuf.length) {
+    const tag = readVarint(protobuf, pos);
+    if (!tag) return null;
+    pos = tag.next;
+    const fieldNumber = tag.value >>> 3;
+    const wireType = tag.value & 0x7;
+
+    if (wireType === 0) {
+      const val = readVarint(protobuf, pos);
+      if (!val) return null;
+      pos = val.next;
+    } else if (wireType === 2) {
+      const len = readVarint(protobuf, pos);
+      if (!len || len.next + len.value > protobuf.length) return null;
+      const start = len.next;
+      const end = start + len.value;
+      if (fieldNumber === 2) return null; // crypt14 header
+      if (fieldNumber === 3) {
+        // C15IV submessage: field 1 is 16-byte IV
+        let subPos = start;
+        while (subPos < end) {
+          const subTag = readVarint(protobuf, subPos);
+          if (!subTag) return null;
+          subPos = subTag.next;
+          const subField = subTag.value >>> 3;
+          const subWire = subTag.value & 0x7;
+          if (subWire === 2) {
+            const subLen = readVarint(protobuf, subPos);
+            if (!subLen || subLen.next + subLen.value > end) return null;
+            if (subField === 1 && subLen.value === 16) {
+              return protobuf.subarray(subLen.next, subLen.next + 16);
+            }
+            subPos = subLen.next + subLen.value;
+          } else if (subWire === 0) {
+            const v = readVarint(protobuf, subPos);
+            if (!v) return null;
+            subPos = v.next;
+          } else {
+            return null;
+          }
+        }
+      }
+      pos = end;
+    } else if (wireType === 5) {
+      pos += 4;
+    } else if (wireType === 1) {
+      pos += 8;
+    } else {
+      return null;
+    }
+  }
+  return null;
+}
+
+function deriveCrypt15Key(hexKey: string): Buffer {
+  const rootKey = Buffer.from(hexKey, "hex");
+  const privateKey = createHmac("sha256", Buffer.alloc(32))
+    .update(rootKey)
+    .digest();
+  return createHmac("sha256", privateKey)
+    .update(Buffer.from("backup encryption"))
+    .update(Buffer.from([1]))
+    .digest();
+}
+
+/**
+ * Fast native streaming decryptor for .crypt15 backups using OpenSSL AES-256-GCM and zlib.
+ * Returns true if decryption succeeded and produced a valid SQLite database, false to fall back to wadecrypt.
+ */
+export async function tryDecryptCrypt15Native(
+  backupPath: string,
+  hexKey: string,
+  outputPath: string,
+): Promise<boolean> {
+  if (!/^[0-9a-fA-F]{64}$/.test(hexKey)) return false;
+
+  const fileSize = statSync(backupPath).size;
+  if (fileSize < 64) return false;
+
+  const fd = openSync(backupPath, "r");
+  let headerLength: number;
+  let iv: Buffer | null;
+  const trailer = Buffer.alloc(32);
+
+  try {
+    const head = Buffer.alloc(Math.min(512, fileSize));
+    const headRead = readSync(fd, head, 0, head.length, 0);
+    if (headRead < 4) return false;
+
+    const protobufSize = head[0]!;
+    const hasFeatureFlag = head[1] === 1;
+    const pbStart = hasFeatureFlag ? 2 : 1;
+    headerLength = pbStart + protobufSize;
+    if (headerLength > headRead || headerLength + 32 >= fileSize) return false;
+
+    iv = parseCrypt15IvFromProtobuf(head.subarray(pbStart, headerLength));
+    if (!iv) return false;
+
+    readSync(fd, trailer, 0, 32, fileSize - 32);
+  } finally {
+    closeSync(fd);
+  }
+
+  const aesKey = deriveCrypt15Key(hexKey);
+  const tempPath = `${outputPath}.${process.pid}.${Date.now()}.tmp`;
+
+  try {
+    const decipher = createDecipheriv("aes-256-gcm", aesKey, iv);
+    decipher.setAuthTag(trailer.subarray(0, 16));
+    const inflate = createInflate({ chunkSize: 256 * 1024 });
+
+    await pipeline(
+      createReadStream(backupPath, {
+        start: headerLength,
+        end: fileSize - 33,
+        highWaterMark: 1024 * 1024,
+      }),
+      decipher,
+      inflate,
+      createWriteStream(tempPath, { highWaterMark: 1024 * 1024 }),
+    );
+
+    if (!isSqliteDatabase(tempPath)) {
+      try {
+        unlinkSync(tempPath);
+      } catch {
+        // Ignore cleanup failure
+      }
+      return false;
+    }
+
+    renameSync(tempPath, outputPath);
+    return true;
+  } catch {
+    try {
+      if (existsSync(tempPath)) unlinkSync(tempPath);
+    } catch {
+      // Ignore cleanup failure
+    }
+    return false;
+  }
 }
 
 /**
@@ -219,6 +387,13 @@ export async function ensureDecryptedDatabase(options?: {
     existsSync(outputPath) &&
     statSync(outputPath).size > 0 &&
     isSqliteDatabase(outputPath)
+  ) {
+    return outputPath;
+  }
+
+  if (
+    backupPath.toLowerCase().endsWith(".crypt15") &&
+    (await tryDecryptCrypt15Native(backupPath, key, outputPath))
   ) {
     return outputPath;
   }
