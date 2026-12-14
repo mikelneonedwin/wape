@@ -1,7 +1,8 @@
 import { Database } from "bun:sqlite";
-import { drizzle } from "drizzle-orm/bun-sqlite";
-import * as schema from "./schema";
 
+// The WhatsApp backup is only ever read through raw SQL on the Bun SQLite
+// client ($client), so getDatabase returns that client directly instead of
+// wrapping it in an ORM layer every CLI invocation has to load.
 export function getDatabase(dbPath: string) {
   const sqlite = new Database(dbPath, { readonly: true });
   try {
@@ -11,7 +12,7 @@ export function getDatabase(dbPath: string) {
   } catch {
     // Ignore pragma errors on restricted or in-memory SQLite handles
   }
-  return drizzle({ client: sqlite, schema });
+  return { $client: sqlite };
 }
 
 export type AppDatabase = ReturnType<typeof getDatabase>;

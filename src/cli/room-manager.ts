@@ -1,4 +1,3 @@
-import { select } from "@inquirer/prompts";
 import pc from "picocolors";
 import {
   resolveRoomGroups,
@@ -27,7 +26,7 @@ import type {
 } from "../services/group-lookup";
 import { formatPhoneNumber } from "../services/phone";
 import { printIgnoredGroups } from "./ignore-manager";
-import { searchCheckbox } from "./search-checkbox";
+import { searchCheckbox, select } from "./prompt";
 
 export function formatProvenanceGroupItem(
   group: ContactProvenanceGroup,

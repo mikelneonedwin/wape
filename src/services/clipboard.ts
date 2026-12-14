@@ -1,4 +1,3 @@
-import clipboardy from "clipboardy";
 import { spawn } from "node:child_process";
 
 function copyViaXclip(text: string): Promise<boolean> {
@@ -28,6 +27,9 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 
   try {
+    // Loaded lazily: clipboardy is one of the heaviest imports in the CLI and
+    // is only needed when the native xclip path above did not succeed.
+    const { default: clipboardy } = await import("clipboardy");
     await clipboardy.write(text);
     return true;
   } catch {
