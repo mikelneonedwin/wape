@@ -8,6 +8,7 @@ import {
   getSyncIdHash,
 } from "../src/services/sync";
 import {
+  findKnownOneoffLabel,
   getAppConfig,
   getContactProvenance,
   getContactsFromList,
@@ -193,6 +194,52 @@ describe("wape sync snapshots", () => {
       expect(localProvenance?.groups.map((g) => g.subject)).toContain(
         "Local Group",
       );
+    } finally {
+      useHome(dirA);
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("carries the one-off owner fingerprint across devices", () => {
+    const dirA = homeDir;
+    const dirB = mkdtempSync(join(tmpdir(), "wape-sync-test-b-"));
+
+    try {
+      useHome(dirA);
+      recordScanProvenance({
+        type: "oneoff",
+        label: "Synced Peter",
+        ownerPhone: "+2348000000011",
+        ownerLid: "445566778899001",
+        groups: [
+          {
+            jid: "333@g.us",
+            subject: "Synced Peter Group",
+            communityName: null,
+            phones: ["08012345678"],
+          },
+        ],
+      });
+      const snapshotA = createSyncSnapshot();
+      expect(snapshotA.database.sources[0]?.ownerLid).toBe("445566778899001");
+
+      useHome(dirB);
+      applySyncSnapshot(snapshotA);
+
+      // The second device recognizes later backups from the same account
+      // by either half of the fingerprint, with no label prompt needed.
+      expect(findKnownOneoffLabel({ ownerLid: "445566778899001" })).toBe(
+        "Synced Peter",
+      );
+      expect(findKnownOneoffLabel({ ownerPhone: "+2348000000011" })).toBe(
+        "Synced Peter",
+      );
+      expect(
+        findKnownOneoffLabel({
+          ownerPhone: "+2348000000099",
+          ownerLid: "445566778899001",
+        }),
+      ).toBe("Synced Peter");
     } finally {
       useHome(dirA);
       rmSync(dirB, { recursive: true, force: true });

@@ -83,6 +83,18 @@ export function normalizeOwnerPhoneNumber(raw: string): string | null {
 }
 
 /**
+ * Normalizes a WhatsApp account owner's LID (the pseudonymous account ID
+ * that replaces the phone number on the lid namespace) to its digit string,
+ * or null when the value cannot be a LID.
+ */
+export function normalizeWhatsAppOwnerLid(
+  raw: string | null | undefined,
+): string | null {
+  const digits = (raw ?? "").replace(/\D/g, "");
+  return digits.length >= 10 && digits.length <= 20 ? digits : null;
+}
+
+/**
  * Extracts and deduplicates valid Nigerian phone numbers from arbitrary text
  * (e.g., piped CLI output containing ANSI codes, headers, bullets, or formatted numbers).
  * Preserves the order of first appearance.

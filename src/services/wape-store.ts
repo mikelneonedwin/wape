@@ -9,7 +9,11 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, resolve } from "node:path";
-import { normalizeNigerianPhoneNumber } from "./phone";
+import {
+  normalizeNigerianPhoneNumber,
+  normalizeOwnerPhoneNumber,
+  normalizeWhatsAppOwnerLid,
+} from "./phone";
 import { parseDateRange, type ExportFilterOptions } from "./chat-exporter";
 
 export interface Room {
@@ -221,6 +225,7 @@ function initWapeDbSchema(db: Database): void {
       type TEXT NOT NULL,
       label TEXT NOT NULL,
       owner_phone TEXT,
+      owner_lid TEXT,
       scanned_at INTEGER NOT NULL
     );
 
@@ -310,6 +315,19 @@ function initWapeDbSchema(db: Database): void {
   }
   if (!groupsColNames.has("participant_count_at")) {
     db.run(`ALTER TABLE groups ADD COLUMN participant_count_at INTEGER`);
+  }
+
+  // The owner's WhatsApp LID sits next to owner_phone on each source. The
+  // pair is the fingerprint that ties later backups from the same account
+  // to the label chosen for the first one, even when only one half of the
+  // pair is detectable in a given backup. Sources recorded before this
+  // column existed simply carry a null LID until their next scan.
+  const sourcesCols = db.query(`PRAGMA table_info(sources)`).all() as {
+    name: string;
+  }[];
+  const sourcesColNames = new Set(sourcesCols.map((c) => c.name));
+  if (!sourcesColNames.has("owner_lid")) {
+    db.run(`ALTER TABLE sources ADD COLUMN owner_lid TEXT`);
   }
 
   // Ensure default global lists exist
@@ -1039,10 +1057,103 @@ export function sanitizeParticipantCount(
     : null;
 }
 
+function storedOwnerPhone(value: string | null | undefined): string | null {
+  // Stored verbatim, as sources always were: displays format the value at
+  // print time. Matching tolerates the different recorded spellings of the
+  // same number instead (see ownerPhoneMatchCandidates).
+  const trimmed = value?.trim() ?? "";
+  return trimmed ? trimmed : null;
+}
+
+function ownerPhoneMatchCandidates(value: string | null | undefined): string[] {
+  const trimmed = storedOwnerPhone(value);
+  if (!trimmed) return [];
+  const normalized = normalizeOwnerPhoneNumber(trimmed) ?? trimmed;
+  const digits = normalized.replace(/\D/g, "");
+  const candidates = new Set<string>([trimmed, normalized, digits]);
+  if (digits.length === 13 && digits.startsWith("234")) {
+    candidates.add(`0${digits.slice(3)}`);
+    candidates.add(digits.slice(3));
+  } else if (digits.length === 11 && digits.startsWith("0")) {
+    candidates.add(`234${digits.slice(1)}`);
+    candidates.add(digits.slice(1));
+  }
+  return [...candidates];
+}
+
+function normalizeStoredOwnerLid(
+  value: string | null | undefined,
+): string | null {
+  return normalizeWhatsAppOwnerLid(value);
+}
+
+/**
+ * Finds the label previously chosen for one-off backups taken from the same
+ * WhatsApp account, matched on the owner identity recorded inside those
+ * backups (owner phone or LID), never on the decryption key, which changes
+ * with every backup. Matching on either identifier means a backup still
+ * resolves after the owner changes phone numbers, as long as the LID was
+ * recorded, and a LID-only backup resolves against a source recorded with
+ * only a phone number once that source has been rescanned. The LID is the
+ * account-bound identifier, so it takes precedence over the phone when the
+ * two point at different labels, and a phone match whose stored LID
+ * contradicts the detected LID does not count, which keeps a recycled phone
+ * number from resolving to its previous owner. The generic fallback label
+ * is never returned, since reusing it would hide a real label recorded
+ * earlier for the same owner.
+ */
+export function findKnownOneoffLabel(options: {
+  ownerPhone?: string | null;
+  ownerLid?: string | null;
+}): string | null {
+  const phoneCandidates = ownerPhoneMatchCandidates(options.ownerPhone);
+  const ownerLid = normalizeStoredOwnerLid(options.ownerLid);
+  if (phoneCandidates.length === 0 && !ownerLid) return null;
+
+  const db = getWapeDb();
+  const clauses: string[] = [];
+  const params: string[] = [];
+  if (phoneCandidates.length > 0) {
+    clauses.push(
+      `owner_phone IN (${phoneCandidates.map(() => "?").join(", ")})`,
+    );
+    params.push(...phoneCandidates);
+  }
+  if (ownerLid) {
+    clauses.push("owner_lid = ?");
+    params.push(ownerLid);
+  }
+
+  let lidGuard = "";
+  const orderBy = ownerLid
+    ? `CASE WHEN owner_lid = ? THEN 0 ELSE 1 END, scanned_at DESC`
+    : `scanned_at DESC`;
+  if (ownerLid) {
+    lidGuard = `AND (owner_lid IS NULL OR owner_lid = ?)`;
+    params.push(ownerLid);
+  }
+  const orderParams = ownerLid ? [ownerLid] : [];
+
+  const row = db
+    .query(
+      `SELECT label FROM sources
+       WHERE type = 'oneoff'
+         AND label <> 'One-off Backup'
+         AND (${clauses.join(" OR ")})
+         ${lidGuard}
+       ORDER BY ${orderBy}
+       LIMIT 1`,
+    )
+    .get(...params, ...orderParams) as { label: string } | null;
+  const label = row?.label?.trim();
+  return label ? label : null;
+}
+
 export function recordScanProvenance(options: {
   type: "primary" | "oneoff";
   label: string;
   ownerPhone?: string | null;
+  ownerLid?: string | null;
   groups: RecordProvenanceGroupItem[];
 }): { sourceId: number } {
   const db = getWapeDb();
@@ -1051,11 +1162,13 @@ export function recordScanProvenance(options: {
   let sourceId = 0;
 
   db.transaction(() => {
+    const ownerPhone = storedOwnerPhone(options.ownerPhone);
+    const ownerLid = normalizeStoredOwnerLid(options.ownerLid);
     const insertSourceStmt = db.prepare(
-      `INSERT INTO sources (type, label, owner_phone, scanned_at) VALUES (?, ?, ?, ?)`,
+      `INSERT INTO sources (type, label, owner_phone, owner_lid, scanned_at) VALUES (?, ?, ?, ?, ?)`,
     );
     const updateSourceStmt = db.prepare(
-      `UPDATE sources SET scanned_at = ?, owner_phone = COALESCE(?, owner_phone) WHERE id = ?`,
+      `UPDATE sources SET scanned_at = ?, owner_phone = COALESCE(?, owner_phone), owner_lid = COALESCE(?, owner_lid) WHERE id = ?`,
     );
     const insertGroupStmt = db.prepare(GROUP_UPSERT_SQL);
 
@@ -1065,12 +1178,13 @@ export function recordScanProvenance(options: {
 
     if (existingSource) {
       sourceId = existingSource.id;
-      updateSourceStmt.run(now, options.ownerPhone ?? null, sourceId);
+      updateSourceStmt.run(now, ownerPhone, ownerLid, sourceId);
     } else {
       insertSourceStmt.run(
         options.type,
         options.label,
-        options.ownerPhone ?? null,
+        ownerPhone,
+        ownerLid,
         now,
       );
       const sourceRow = db.query(`SELECT last_insert_rowid() as id`).get() as {
@@ -1162,6 +1276,7 @@ export function syncRoomsBatchToStore(options: {
   scanType: "primary" | "oneoff";
   sourceLabel: string;
   ownerPhone?: string | null;
+  ownerLid?: string | null;
   rooms: BatchRoomScanItem[];
   provenanceGroups: BatchRoomScanProvenanceItem[];
 }): Map<string, BatchRoomScanResult> {
@@ -1192,6 +1307,8 @@ export function syncRoomsBatchToStore(options: {
     const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
 
     // 3. Resolve or insert source
+    const ownerPhone = storedOwnerPhone(options.ownerPhone);
+    const ownerLid = normalizeStoredOwnerLid(options.ownerLid);
     let sourceId: number;
     const existingSource = db
       .query("SELECT id FROM sources WHERE type = ? AND label = ?")
@@ -1200,18 +1317,13 @@ export function syncRoomsBatchToStore(options: {
     if (existingSource) {
       sourceId = existingSource.id;
       db.run(
-        "UPDATE sources SET scanned_at = ?, owner_phone = COALESCE(?, owner_phone) WHERE id = ?",
-        [now, options.ownerPhone ?? null, sourceId],
+        "UPDATE sources SET scanned_at = ?, owner_phone = COALESCE(?, owner_phone), owner_lid = COALESCE(?, owner_lid) WHERE id = ?",
+        [now, ownerPhone, ownerLid, sourceId],
       );
     } else {
       db.run(
-        "INSERT INTO sources (type, label, owner_phone, scanned_at) VALUES (?, ?, ?, ?)",
-        [
-          options.scanType,
-          options.sourceLabel,
-          options.ownerPhone ?? null,
-          now,
-        ],
+        "INSERT INTO sources (type, label, owner_phone, owner_lid, scanned_at) VALUES (?, ?, ?, ?, ?)",
+        [options.scanType, options.sourceLabel, ownerPhone, ownerLid, now],
       );
       sourceId = (
         db.query("SELECT last_insert_rowid() as id").get() as { id: number }
