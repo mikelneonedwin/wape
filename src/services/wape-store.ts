@@ -714,34 +714,32 @@ export function saveContactsToList(
   const list = getOrCreateList(listName);
   const now = Date.now();
 
-  withForeignKeysOff(db, () =>
-    db.transaction(() => {
-      const uniquePhones = new Set<string>();
-      for (const phone of contacts) {
-        const normalized = normalizeNigerianPhoneNumber(phone);
-        if (normalized) {
-          uniquePhones.add(normalized);
-        }
+  db.transaction(() => {
+    const uniquePhones = new Set<string>();
+    for (const phone of contacts) {
+      const normalized = normalizeNigerianPhoneNumber(phone);
+      if (normalized) {
+        uniquePhones.add(normalized);
       }
-      insertMissingContacts(db, uniquePhones, now);
-      const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
+    }
+    insertMissingContacts(db, uniquePhones, now);
+    const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
 
-      db.run(`DELETE FROM list_contacts WHERE list_id = ?`, [list.id]);
+    db.run(`DELETE FROM list_contacts WHERE list_id = ?`, [list.id]);
 
-      const sortedContactIds = Array.from(contactIdByPhone.values()).sort(
-        (a, b) => a - b,
-      );
-      insertRowsBatched(
-        db,
-        "list_contacts",
-        "list_id, contact_id",
-        sortedContactIds.map((contactId) => [list.id, contactId]),
-        true,
-      );
+    const sortedContactIds = Array.from(contactIdByPhone.values()).sort(
+      (a, b) => a - b,
+    );
+    insertRowsBatched(
+      db,
+      "list_contacts",
+      "list_id, contact_id",
+      sortedContactIds.map((contactId) => [list.id, contactId]),
+      true,
+    );
 
-      db.run(`UPDATE lists SET updated_at = ? WHERE id = ?`, [now, list.id]);
-    })(),
-  );
+    db.run(`UPDATE lists SET updated_at = ? WHERE id = ?`, [now, list.id]);
+  })();
 }
 
 export function addContactsToList(
@@ -753,45 +751,43 @@ export function addContactsToList(
   const now = Date.now();
   let addedCount = 0;
 
-  withForeignKeysOff(db, () =>
-    db.transaction(() => {
-      const uniquePhones = new Set<string>();
-      for (const phone of newContacts) {
-        const normalized = normalizeNigerianPhoneNumber(phone);
-        if (normalized) {
-          uniquePhones.add(normalized);
-        }
+  db.transaction(() => {
+    const uniquePhones = new Set<string>();
+    for (const phone of newContacts) {
+      const normalized = normalizeNigerianPhoneNumber(phone);
+      if (normalized) {
+        uniquePhones.add(normalized);
       }
-      insertMissingContacts(db, uniquePhones, now);
-      const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
+    }
+    insertMissingContacts(db, uniquePhones, now);
+    const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
 
-      const beforeRow = db
-        .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
-        .get(list.id) as { cnt: number };
+    const beforeRow = db
+      .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
+      .get(list.id) as { cnt: number };
 
-      const sortedContactIds = Array.from(contactIdByPhone.values()).sort(
-        (a, b) => a - b,
-      );
-      const existingListIds = loadListContactIdSet(db, list.id);
-      const missingContactIds = sortedContactIds.filter(
-        (id) => !existingListIds.has(id),
-      );
-      insertRowsBatched(
-        db,
-        "list_contacts",
-        "list_id, contact_id",
-        missingContactIds.map((contactId) => [list.id, contactId]),
-        true,
-      );
+    const sortedContactIds = Array.from(contactIdByPhone.values()).sort(
+      (a, b) => a - b,
+    );
+    const existingListIds = loadListContactIdSet(db, list.id);
+    const missingContactIds = sortedContactIds.filter(
+      (id) => !existingListIds.has(id),
+    );
+    insertRowsBatched(
+      db,
+      "list_contacts",
+      "list_id, contact_id",
+      missingContactIds.map((contactId) => [list.id, contactId]),
+      true,
+    );
 
-      const afterRow = db
-        .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
-        .get(list.id) as { cnt: number };
+    const afterRow = db
+      .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
+      .get(list.id) as { cnt: number };
 
-      addedCount = Math.max(0, afterRow.cnt - beforeRow.cnt);
-      db.run(`UPDATE lists SET updated_at = ? WHERE id = ?`, [now, list.id]);
-    })(),
-  );
+    addedCount = Math.max(0, afterRow.cnt - beforeRow.cnt);
+    db.run(`UPDATE lists SET updated_at = ? WHERE id = ?`, [now, list.id]);
+  })();
 
   const totalRow = db
     .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
@@ -1029,23 +1025,6 @@ function loadListContactIdSet(
 }
 
 /**
- * Runs fn with FK enforcement paused. Batch writers insert rows derived
- * from rows just inserted in the same transaction (valid by construction);
- * enforcement is always restored afterwards.
- */
-function withForeignKeysOff(
-  db: ReturnType<typeof getWapeDb>,
-  fn: () => void,
-): void {
-  db.exec("PRAGMA foreign_keys = OFF;");
-  try {
-    fn();
-  } finally {
-    db.exec("PRAGMA foreign_keys = ON;");
-  }
-}
-
-/**
  * Normalizes a participant count coming from a backup or a sync peer to a
  * non-negative integer, or null when the value is absent or not usable.
  */
@@ -1071,96 +1050,90 @@ export function recordScanProvenance(options: {
 
   let sourceId = 0;
 
-  withForeignKeysOff(db, () =>
-    db.transaction(() => {
-      const insertSourceStmt = db.prepare(
-        `INSERT INTO sources (type, label, owner_phone, scanned_at) VALUES (?, ?, ?, ?)`,
+  db.transaction(() => {
+    const insertSourceStmt = db.prepare(
+      `INSERT INTO sources (type, label, owner_phone, scanned_at) VALUES (?, ?, ?, ?)`,
+    );
+    const updateSourceStmt = db.prepare(
+      `UPDATE sources SET scanned_at = ?, owner_phone = COALESCE(?, owner_phone) WHERE id = ?`,
+    );
+    const insertGroupStmt = db.prepare(GROUP_UPSERT_SQL);
+
+    const existingSource = db
+      .query(`SELECT id FROM sources WHERE type = ? AND label = ?`)
+      .get(options.type, options.label) as { id: number } | null;
+
+    if (existingSource) {
+      sourceId = existingSource.id;
+      updateSourceStmt.run(now, options.ownerPhone ?? null, sourceId);
+    } else {
+      insertSourceStmt.run(
+        options.type,
+        options.label,
+        options.ownerPhone ?? null,
+        now,
       );
-      const updateSourceStmt = db.prepare(
-        `UPDATE sources SET scanned_at = ?, owner_phone = COALESCE(?, owner_phone) WHERE id = ?`,
+      const sourceRow = db.query(`SELECT last_insert_rowid() as id`).get() as {
+        id: number;
+      };
+      sourceId = sourceRow.id;
+    }
+
+    // Rows are staged in JS and written with batched inserts (see
+    // syncRoomsBatchToStore for the same pattern).
+    const provRows: { jid: string; phone: string }[] = [];
+    const uniquePhones = new Set<string>();
+    const getGroupStmt = db.prepare(
+      "SELECT id FROM groups WHERE source_id = ? AND jid = ?",
+    );
+    const groupIdByJid = new Map<string, number>();
+
+    for (const group of options.groups) {
+      const participantCount = sanitizeParticipantCount(group.participantCount);
+      insertGroupStmt.run(
+        sourceId,
+        group.jid,
+        group.subject,
+        group.communityName ?? null,
+        participantCount,
+        participantCount !== null ? now : null,
       );
-      const insertGroupStmt = db.prepare(GROUP_UPSERT_SQL);
+      const gRow = getGroupStmt.get(sourceId, group.jid) as { id: number };
+      groupIdByJid.set(group.jid, gRow.id);
 
-      const existingSource = db
-        .query(`SELECT id FROM sources WHERE type = ? AND label = ?`)
-        .get(options.type, options.label) as { id: number } | null;
-
-      if (existingSource) {
-        sourceId = existingSource.id;
-        updateSourceStmt.run(now, options.ownerPhone ?? null, sourceId);
-      } else {
-        insertSourceStmt.run(
-          options.type,
-          options.label,
-          options.ownerPhone ?? null,
-          now,
-        );
-        const sourceRow = db
-          .query(`SELECT last_insert_rowid() as id`)
-          .get() as {
-          id: number;
-        };
-        sourceId = sourceRow.id;
-      }
-
-      // Rows are staged in JS and written with batched inserts (see
-      // syncRoomsBatchToStore for the same pattern).
-      const provRows: { jid: string; phone: string }[] = [];
-      const uniquePhones = new Set<string>();
-      const getGroupStmt = db.prepare(
-        "SELECT id FROM groups WHERE source_id = ? AND jid = ?",
-      );
-      const groupIdByJid = new Map<string, number>();
-
-      for (const group of options.groups) {
-        const participantCount = sanitizeParticipantCount(
-          group.participantCount,
-        );
-        insertGroupStmt.run(
-          sourceId,
-          group.jid,
-          group.subject,
-          group.communityName ?? null,
-          participantCount,
-          participantCount !== null ? now : null,
-        );
-        const gRow = getGroupStmt.get(sourceId, group.jid) as { id: number };
-        groupIdByJid.set(group.jid, gRow.id);
-
-        for (const rawPhone of group.phones) {
-          const normalized = normalizeNigerianPhoneNumber(rawPhone);
-          if (normalized) {
-            provRows.push({ jid: group.jid, phone: normalized });
-            uniquePhones.add(normalized);
-          }
+      for (const rawPhone of group.phones) {
+        const normalized = normalizeNigerianPhoneNumber(rawPhone);
+        if (normalized) {
+          provRows.push({ jid: group.jid, phone: normalized });
+          uniquePhones.add(normalized);
         }
       }
+    }
 
-      insertMissingContacts(db, uniquePhones, now);
-      const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
+    insertMissingContacts(db, uniquePhones, now);
+    const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
 
-      const cgsRows: (string | number)[][] = [];
-      for (const row of provRows) {
-        const contactId = contactIdByPhone.get(row.phone);
-        const groupId = groupIdByJid.get(row.jid);
-        if (contactId !== undefined && groupId !== undefined) {
-          cgsRows.push([contactId, groupId]);
-        }
+    const cgsRows: (string | number)[][] = [];
+    for (const row of provRows) {
+      const contactId = contactIdByPhone.get(row.phone);
+      const groupId = groupIdByJid.get(row.jid);
+      if (contactId !== undefined && groupId !== undefined) {
+        cgsRows.push([contactId, groupId]);
       }
-      cgsRows.sort(
-        (a, b) =>
-          (a[0] as number) - (b[0] as number) ||
-          (a[1] as number) - (b[1] as number),
-      );
-      insertRowsBatched(
-        db,
-        "contact_group_sources",
-        "contact_id, group_id",
-        filterMissingCgsRows(cgsRows, loadExistingCgsByGroup(db, sourceId)),
-        true,
-      );
-    })(),
-  );
+    }
+    cgsRows.sort(
+      (a, b) =>
+        (a[0] as number) - (b[0] as number) ||
+        (a[1] as number) - (b[1] as number),
+    );
+    insertRowsBatched(
+      db,
+      "contact_group_sources",
+      "contact_id, group_id",
+      filterMissingCgsRows(cgsRows, loadExistingCgsByGroup(db, sourceId)),
+      true,
+    );
+  })();
 
   return { sourceId };
 }
@@ -1196,146 +1169,142 @@ export function syncRoomsBatchToStore(options: {
   const now = Date.now();
   const results = new Map<string, BatchRoomScanResult>();
 
-  withForeignKeysOff(db, () =>
-    db.transaction(() => {
-      // 1. Collect (jidRowId, phone) rows and the deduplicated phone set in
-      // JS; all joins below stage integer-id rows in JS and write them with
-      // batched multi-row inserts, instead of materializing temp tables and
-      // re-joining them on phone strings in SQL.
-      const contactRows: { jidRowId: number; phone: string }[] = [];
-      const uniquePhones = new Set<string>();
-      for (const g of options.provenanceGroups) {
-        for (const rawPhone of g.phones) {
-          const normalized = normalizeNigerianPhoneNumber(rawPhone);
-          if (normalized) {
-            contactRows.push({ jidRowId: g.jidRowId, phone: normalized });
-            uniquePhones.add(normalized);
-          }
+  db.transaction(() => {
+    // 1. Collect (jidRowId, phone) rows and the deduplicated phone set in
+    // JS; all joins below stage integer-id rows in JS and write them with
+    // batched multi-row inserts, instead of materializing temp tables and
+    // re-joining them on phone strings in SQL.
+    const contactRows: { jidRowId: number; phone: string }[] = [];
+    const uniquePhones = new Set<string>();
+    for (const g of options.provenanceGroups) {
+      for (const rawPhone of g.phones) {
+        const normalized = normalizeNigerianPhoneNumber(rawPhone);
+        if (normalized) {
+          contactRows.push({ jidRowId: g.jidRowId, phone: normalized });
+          uniquePhones.add(normalized);
         }
       }
+    }
 
-      // 2. Insert all newly discovered Nigerian contacts directly from the
-      // deduplicated set, then resolve phone -> contact_id once in JS.
-      insertMissingContacts(db, uniquePhones, now);
-      const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
+    // 2. Insert all newly discovered Nigerian contacts directly from the
+    // deduplicated set, then resolve phone -> contact_id once in JS.
+    insertMissingContacts(db, uniquePhones, now);
+    const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
 
-      // 3. Resolve or insert source
-      let sourceId: number;
-      const existingSource = db
-        .query("SELECT id FROM sources WHERE type = ? AND label = ?")
-        .get(options.scanType, options.sourceLabel) as { id: number } | null;
+    // 3. Resolve or insert source
+    let sourceId: number;
+    const existingSource = db
+      .query("SELECT id FROM sources WHERE type = ? AND label = ?")
+      .get(options.scanType, options.sourceLabel) as { id: number } | null;
 
-      if (existingSource) {
-        sourceId = existingSource.id;
-        db.run(
-          "UPDATE sources SET scanned_at = ?, owner_phone = COALESCE(?, owner_phone) WHERE id = ?",
-          [now, options.ownerPhone ?? null, sourceId],
-        );
-      } else {
-        db.run(
-          "INSERT INTO sources (type, label, owner_phone, scanned_at) VALUES (?, ?, ?, ?)",
-          [
-            options.scanType,
-            options.sourceLabel,
-            options.ownerPhone ?? null,
-            now,
-          ],
-        );
-        sourceId = (
-          db.query("SELECT last_insert_rowid() as id").get() as { id: number }
-        ).id;
-      }
-
-      // 4. Upsert groups and map WhatsApp JID row IDs to SQLite group IDs in JS
-      const insertGroupStmt = db.prepare(GROUP_UPSERT_SQL);
-      const getGroupStmt = db.prepare(
-        "SELECT id FROM groups WHERE source_id = ? AND jid = ?",
+    if (existingSource) {
+      sourceId = existingSource.id;
+      db.run(
+        "UPDATE sources SET scanned_at = ?, owner_phone = COALESCE(?, owner_phone) WHERE id = ?",
+        [now, options.ownerPhone ?? null, sourceId],
       );
-      const groupIdByJidRowId = new Map<number, number>();
+    } else {
+      db.run(
+        "INSERT INTO sources (type, label, owner_phone, scanned_at) VALUES (?, ?, ?, ?)",
+        [
+          options.scanType,
+          options.sourceLabel,
+          options.ownerPhone ?? null,
+          now,
+        ],
+      );
+      sourceId = (
+        db.query("SELECT last_insert_rowid() as id").get() as { id: number }
+      ).id;
+    }
 
-      for (const g of options.provenanceGroups) {
-        const participantCount = sanitizeParticipantCount(g.participantCount);
-        insertGroupStmt.run(
-          sourceId,
-          g.jid,
-          g.subject,
-          g.communityName ?? null,
-          participantCount,
-          participantCount !== null ? now : null,
-        );
-        const gRow = getGroupStmt.get(sourceId, g.jid) as { id: number };
-        groupIdByJidRowId.set(g.jidRowId, gRow.id);
+    // 4. Upsert groups and map WhatsApp JID row IDs to SQLite group IDs in JS
+    const insertGroupStmt = db.prepare(GROUP_UPSERT_SQL);
+    const getGroupStmt = db.prepare(
+      "SELECT id FROM groups WHERE source_id = ? AND jid = ?",
+    );
+    const groupIdByJidRowId = new Map<number, number>();
+
+    for (const g of options.provenanceGroups) {
+      const participantCount = sanitizeParticipantCount(g.participantCount);
+      insertGroupStmt.run(
+        sourceId,
+        g.jid,
+        g.subject,
+        g.communityName ?? null,
+        participantCount,
+        participantCount !== null ? now : null,
+      );
+      const gRow = getGroupStmt.get(sourceId, g.jid) as { id: number };
+      groupIdByJidRowId.set(g.jidRowId, gRow.id);
+    }
+
+    // 5. Connect contacts to group provenance. Rows are sorted by the
+    // (contact_id, group_id) primary key so inserts land sequentially
+    // instead of at random B-tree positions.
+    const cgsRows: (string | number)[][] = [];
+    for (const row of contactRows) {
+      const contactId = contactIdByPhone.get(row.phone);
+      const groupId = groupIdByJidRowId.get(row.jidRowId);
+      if (contactId !== undefined && groupId !== undefined) {
+        cgsRows.push([contactId, groupId]);
       }
+    }
+    cgsRows.sort(
+      (a, b) =>
+        (a[0] as number) - (b[0] as number) ||
+        (a[1] as number) - (b[1] as number),
+    );
+    insertRowsBatched(
+      db,
+      "contact_group_sources",
+      "contact_id, group_id",
+      filterMissingCgsRows(cgsRows, loadExistingCgsByGroup(db, sourceId)),
+      true,
+    );
 
-      // 5. Connect contacts to group provenance. Rows are sorted by the
-      // (contact_id, group_id) primary key so inserts land sequentially
-      // instead of at random B-tree positions.
-      const cgsRows: (string | number)[][] = [];
+    // 6. Connect room active group contacts to lists (deduplicated per
+    // room in JS from the same staged rows)
+    for (const roomItem of options.rooms) {
+      const list = getOrCreateList(roomItem.targetListName);
+      const beforeRow = db
+        .query("SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?")
+        .get(list.id) as { cnt: number };
+
+      const roomJidSet = new Set(roomItem.activeJidRowIds);
+      const roomContactIds = new Set<number>();
       for (const row of contactRows) {
+        if (!roomJidSet.has(row.jidRowId)) continue;
         const contactId = contactIdByPhone.get(row.phone);
-        const groupId = groupIdByJidRowId.get(row.jidRowId);
-        if (contactId !== undefined && groupId !== undefined) {
-          cgsRows.push([contactId, groupId]);
+        if (contactId !== undefined) {
+          roomContactIds.add(contactId);
         }
       }
-      cgsRows.sort(
-        (a, b) =>
-          (a[0] as number) - (b[0] as number) ||
-          (a[1] as number) - (b[1] as number),
+      const sortedContactIds = Array.from(roomContactIds).sort((a, b) => a - b);
+      const existingListIds = loadListContactIdSet(db, list.id);
+      const missingContactIds = sortedContactIds.filter(
+        (id) => !existingListIds.has(id),
       );
       insertRowsBatched(
         db,
-        "contact_group_sources",
-        "contact_id, group_id",
-        filterMissingCgsRows(cgsRows, loadExistingCgsByGroup(db, sourceId)),
+        "list_contacts",
+        "list_id, contact_id",
+        missingContactIds.map((contactId) => [list.id, contactId]),
         true,
       );
 
-      // 6. Connect room active group contacts to lists (deduplicated per
-      // room in JS from the same staged rows)
-      for (const roomItem of options.rooms) {
-        const list = getOrCreateList(roomItem.targetListName);
-        const beforeRow = db
-          .query("SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?")
-          .get(list.id) as { cnt: number };
+      db.run("UPDATE lists SET updated_at = ? WHERE id = ?", [now, list.id]);
 
-        const roomJidSet = new Set(roomItem.activeJidRowIds);
-        const roomContactIds = new Set<number>();
-        for (const row of contactRows) {
-          if (!roomJidSet.has(row.jidRowId)) continue;
-          const contactId = contactIdByPhone.get(row.phone);
-          if (contactId !== undefined) {
-            roomContactIds.add(contactId);
-          }
-        }
-        const sortedContactIds = Array.from(roomContactIds).sort(
-          (a, b) => a - b,
-        );
-        const existingListIds = loadListContactIdSet(db, list.id);
-        const missingContactIds = sortedContactIds.filter(
-          (id) => !existingListIds.has(id),
-        );
-        insertRowsBatched(
-          db,
-          "list_contacts",
-          "list_id, contact_id",
-          missingContactIds.map((contactId) => [list.id, contactId]),
-          true,
-        );
+      const afterRow = db
+        .query("SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?")
+        .get(list.id) as { cnt: number };
 
-        db.run("UPDATE lists SET updated_at = ? WHERE id = ?", [now, list.id]);
-
-        const afterRow = db
-          .query("SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?")
-          .get(list.id) as { cnt: number };
-
-        results.set(roomItem.roomId, {
-          addedCount: Math.max(0, afterRow.cnt - beforeRow.cnt),
-          totalCount: afterRow.cnt,
-        });
-      }
-    })(),
-  );
+      results.set(roomItem.roomId, {
+        addedCount: Math.max(0, afterRow.cnt - beforeRow.cnt),
+        totalCount: afterRow.cnt,
+      });
+    }
+  })();
 
   return results;
 }
