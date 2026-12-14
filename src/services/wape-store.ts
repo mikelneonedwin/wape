@@ -800,6 +800,72 @@ export function addContactsToList(
   };
 }
 
+export function moveContactsBetweenLists(
+  sourceListName: string,
+  targetListName: string,
+): {
+  success: boolean;
+  error?: string;
+  movedCount: number;
+  targetTotalCount: number;
+} {
+  const db = getWapeDb();
+  const sourceClean = normalizeListName(sourceListName);
+  const targetClean = normalizeListName(targetListName);
+
+  const sourceRow = db
+    .query(`SELECT id FROM lists WHERE name = ?`)
+    .get(sourceClean) as { id: number } | null;
+  if (!sourceRow) {
+    return {
+      success: false,
+      error: `Source list '${sourceClean}' not found.`,
+      movedCount: 0,
+      targetTotalCount: 0,
+    };
+  }
+  if (sourceClean === targetClean) {
+    return {
+      success: false,
+      error: `Source and target are the same list ('${sourceClean}').`,
+      movedCount: 0,
+      targetTotalCount: 0,
+    };
+  }
+
+  const targetList = getOrCreateList(targetClean);
+  const now = Date.now();
+  let movedCount = 0;
+  let targetTotalCount = 0;
+
+  db.transaction(() => {
+    const beforeRow = db
+      .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
+      .get(sourceRow.id) as { cnt: number };
+    movedCount = beforeRow.cnt;
+
+    db.run(
+      `INSERT OR IGNORE INTO list_contacts (list_id, contact_id)
+       SELECT ?, contact_id FROM list_contacts WHERE list_id = ?
+       ORDER BY contact_id`,
+      [targetList.id, sourceRow.id],
+    );
+    db.run(`DELETE FROM list_contacts WHERE list_id = ?`, [sourceRow.id]);
+    db.run(`UPDATE lists SET updated_at = ? WHERE id = ?`, [now, sourceRow.id]);
+    db.run(`UPDATE lists SET updated_at = ? WHERE id = ?`, [
+      now,
+      targetList.id,
+    ]);
+
+    const afterRow = db
+      .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
+      .get(targetList.id) as { cnt: number };
+    targetTotalCount = afterRow.cnt;
+  })();
+
+  return { success: true, movedCount, targetTotalCount };
+}
+
 export function getContactsForGroupJids(groupJids: string[]): Set<string> {
   const result = new Set<string>();
   const cleanJids = groupJids.map((j) => j.trim()).filter(Boolean);

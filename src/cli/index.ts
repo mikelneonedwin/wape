@@ -90,6 +90,7 @@ import {
   getWapeConfigFile,
   isGroupInRoom,
   matchesGroupSearchTokens,
+  moveContactsBetweenLists,
   normalizeGroupSearchText,
   normalizeListName,
   recordScanProvenance,
@@ -3505,6 +3506,13 @@ program
   )
   .action(handlePrint);
 
+program
+  .command("move <from> <to>")
+  .description(
+    "Move all contacts from one list or room to another, emptying the source",
+  )
+  .action(handleMove);
+
 /**
  * WhatsApp Group Invite Links Handlers & Command
  */
@@ -4649,6 +4657,30 @@ async function handleReset(
   console.log("");
 }
 
+function handleMove(from: string, to: string) {
+  try {
+    const source = resolveTargetToList(from);
+    const target = resolveTargetToList(to);
+    const result = moveContactsBetweenLists(source.filePath, target.filePath);
+    if (!result.success) {
+      console.error(pc.red(`\n❌ Error: ${result.error}\n`));
+      process.exit(1);
+    }
+    console.log(
+      pc.green(
+        `\n✅ Moved ${result.movedCount.toLocaleString()} contact(s) from ${pc.bold(source.label)} to ${pc.bold(target.label)} (${result.targetTotalCount.toLocaleString()} total in target).\n`,
+      ),
+    );
+  } catch (error) {
+    console.error(
+      pc.red(
+        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+    process.exit(1);
+  }
+}
+
 const listsCmd = program
   .command("lists")
   .alias("list")
@@ -4691,6 +4723,13 @@ listsCmd
   .alias("reset")
   .description("Empty contacts from a specific list")
   .action((target: string) => handleReset([target], { list: true }));
+
+listsCmd
+  .command("move <from> <to>")
+  .description(
+    "Move all contacts from one list or room to another, emptying the source",
+  )
+  .action(handleMove);
 
 listsCmd
   .command("stats [targets...]")
