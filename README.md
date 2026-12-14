@@ -466,6 +466,8 @@ You do not need separate commands to inspect one-off or client backups. Any comm
 
 When passed, `wape` decrypts and processes that database without overwriting your global `~/.wape/config.json`. The optional `--label` flag tags contact provenance so you can later trace numbers back to that specific client or phone using `wape source`.
 
+You only have to label a person once. Every one-off scan stores the backup owner's own WhatsApp identity from inside the decrypted database, their phone number and LID where the backup exposes them, alongside the label, and that identity acts as a permanent fingerprint for their backups. The decryption key is never used for this, since it changes with every backup. Months later, a fresh backup from the same account is recognized by either identifier, even with a different key and even if the owner changed phone numbers in between, because the LID stays with the account. `wape` then prints that it identified the backup and reuses the earlier label without asking again, and everything scanned from it lands under that same label. An explicit `--label` on the command line always wins over the remembered one. Only the first backup from an account wape has never seen needs a label, which you give with `--label` or, in an interactive terminal, at a one-time prompt. When no owner identity can be read from a backup at all, wape falls back to asking as before, or to the generic one-off label when running non-interactively. The fingerprint syncs between devices together with the sources themselves.
+
 ```bash
 # Scan groups from a client backup directly into a list
 wape scan -k <key> -b /path/to/client.crypt15 -l "Client A" --to leads
