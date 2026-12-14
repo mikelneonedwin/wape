@@ -7,8 +7,8 @@ import {
   getRooms,
   removeIgnoredGroups,
 } from "../services/wape-store";
-import { searchCheckbox } from "./search-checkbox";
 import { formatGroupLabel } from "./room-manager";
+import { searchCheckbox } from "./prompt";
 
 export async function ignoreGroupsInteractive(
   groups: GroupSummary[],

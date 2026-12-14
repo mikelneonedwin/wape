@@ -2,7 +2,6 @@
 
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { input, select } from "@inquirer/prompts";
 import { Command } from "commander";
 import pc from "picocolors";
 import { getDatabase } from "../db";
@@ -72,7 +71,8 @@ import {
   printIgnoredGroups,
   unignoreGroupsInteractive,
 } from "./ignore-manager";
-import { searchCheckbox } from "./search-checkbox";
+import { input, searchCheckbox, select } from "./prompt";
+
 import {
   clearListContacts,
   clearRoomGroups,
@@ -90,6 +90,7 @@ import {
   getWapeConfigFile,
   isGroupInRoom,
   matchesGroupSearchTokens,
+  moveContactsBetweenLists,
   normalizeGroupSearchText,
   normalizeListName,
   recordScanProvenance,
@@ -110,7 +111,7 @@ import {
   resolveGroupLookup,
   type CheckedBackupKind,
 } from "../services/group-lookup";
-import { runWapeSync, type SyncReceivedCounts } from "../services/sync";
+import type { SyncReceivedCounts } from "../services/sync";
 
 const collectRepeatable = (
   value: string,
@@ -146,6 +147,16 @@ async function loadDbAndGroups(backupPath?: string, backupKey?: string) {
   return { db, groups };
 }
 
+// For commands that only read messages/links from the backup: resolving the
+// full group + community graph first would be pure overhead.
+async function loadDb(backupPath?: string, backupKey?: string) {
+  const dbPath = await ensureDecryptedDatabase({
+    backupPath,
+    backupKey,
+  });
+  return getDatabase(dbPath);
+}
+
 interface ChatExportCommandOptions extends ExportFilterOptions {
   room?: string;
   groupSearch?: string;
@@ -165,7 +176,7 @@ interface ChatSearchCommandOptions extends ExportFilterOptions {
 
 async function handleChatSearch(query: string, opts: ChatSearchCommandOptions) {
   try {
-    const { db } = await loadDbAndGroups(opts?.backup, opts?.key);
+    const db = await loadDb(opts?.backup, opts?.key);
 
     if (opts.count) {
       const totalCount = await countMessages(db, query, opts);
@@ -217,9 +228,15 @@ async function handleChatExport(
   opts?: ChatExportCommandOptions,
 ) {
   try {
-    const { db, groups } = await loadDbAndGroups(opts?.backup, opts?.key);
+    const db = await loadDb(opts?.backup, opts?.key);
 
-    let scopedGroups = groups;
+    // The full group list is only needed to scope by room/group-search or
+    // to offer the interactive picker; explicit-target exports skip it.
+    const hasExplicitTarget =
+      (opts?.target ?? []).some((t) => t.trim()) || Boolean(target?.trim());
+    const needsGroups =
+      Boolean(opts?.room || opts?.groupSearch) || !hasExplicitTarget;
+    let scopedGroups = needsGroups ? await fetchAllGroups(db) : [];
     let allowedJidRowIds: Set<number> | undefined;
 
     if (opts?.room) {
@@ -233,12 +250,12 @@ async function handleChatExport(
         );
         process.exit(1);
       }
-      const resolved = resolveRoomGroups(room, groups);
+      const resolved = resolveRoomGroups(room, scopedGroups);
       const activeRowIds = new Set(resolved.activeJidRowIds);
       const activeJids = new Set(
         resolved.activeJidStrings.map((j) => j.toLowerCase()),
       );
-      scopedGroups = groups.filter(
+      scopedGroups = scopedGroups.filter(
         (g) =>
           activeRowIds.has(g.jidRowId) ||
           activeJids.has(g.jidString.toLowerCase()),
@@ -610,9 +627,12 @@ async function executeGroupExport(
 
   // Record provenance in SQLite
   try {
+    const groupsByJidRowId = options?.allGroups
+      ? new Map(options.allGroups.map((g) => [g.jidRowId, g]))
+      : undefined;
     const provenanceGroups: RecordProvenanceGroupItem[] = targetGroupJids.map(
       (jidRowId) => {
-        const gMeta = options?.allGroups?.find((g) => g.jidRowId === jidRowId);
+        const gMeta = groupsByJidRowId?.get(jidRowId);
         const phones = Array.from(groupPhonesMap.get(jidRowId) ?? []);
         return {
           jid: gMeta?.jidString ?? String(jidRowId),
@@ -700,9 +720,10 @@ async function scanMultipleRooms(
     allActiveJids,
   );
 
+  const groupsByJidRowId = new Map(groups.map((g) => [g.jidRowId, g]));
   const provenanceGroups: BatchRoomScanProvenanceItem[] = allActiveJids.map(
     (jidRowId) => {
-      const gMeta = groups.find((g) => g.jidRowId === jidRowId);
+      const gMeta = groupsByJidRowId.get(jidRowId);
       const phones = Array.from(extraction.groupPhonesMap.get(jidRowId) ?? []);
       return {
         jidRowId,
@@ -1199,7 +1220,7 @@ oneoffCmd
   )
   .action(async (options: { key: string; backup?: string }) => {
     try {
-      const { db } = await loadDbAndGroups(options.backup, options.key);
+      const db = await loadDb(options.backup, options.key);
       const allExtractedLinks = await extractWhatsAppGroupLinks(db);
 
       if (allExtractedLinks.length === 0) {
@@ -3167,13 +3188,19 @@ function handleStats(targets?: string[]) {
       return;
     }
 
-    // Multi-way comparison (3+ lists)
+    // Multi-way comparison (3+ lists). Each target's contacts are read once
+    // and reused for both the union and the per-list counts below.
     const common = getCommonContacts(filePaths);
+    const contactsByPath = new Map<string, Set<string>>();
+    for (const f of filePaths) {
+      if (!contactsByPath.has(f)) {
+        contactsByPath.set(f, readContactsFromFile(f));
+      }
+    }
     const allUnique = new Set<string>();
-    filePaths.forEach((f) => {
-      const contacts = readContactsFromFile(f);
+    for (const contacts of contactsByPath.values()) {
       contacts.forEach((c) => allUnique.add(c));
-    });
+    }
 
     console.log(pc.cyan("\n" + "=".repeat(65)));
     console.log(
@@ -3181,7 +3208,7 @@ function handleStats(targets?: string[]) {
     );
     console.log("=".repeat(65));
     filePaths.forEach((f, idx) => {
-      const contacts = readContactsFromFile(f);
+      const contacts = contactsByPath.get(f) ?? readContactsFromFile(f);
       console.log(
         `  ${pc.bold((labels[idx] ?? "").padEnd(28))}: ${pc.yellow(contacts.size.toLocaleString().padStart(8))} contacts`,
       );
@@ -3479,6 +3506,13 @@ program
   )
   .action(handlePrint);
 
+program
+  .command("move <from> <to>")
+  .description(
+    "Move all contacts from one list or room to another, emptying the source",
+  )
+  .action(handleMove);
+
 /**
  * WhatsApp Group Invite Links Handlers & Command
  */
@@ -3602,7 +3636,7 @@ async function handleExtractLinks(
       return;
     }
 
-    const { db } = await loadDbAndGroups(options?.backup, options?.key);
+    const db = await loadDb(options?.backup, options?.key);
     const rawExtractedLinksWithSources =
       await extractWhatsAppGroupLinksWithSources(db);
     const extractedLinksWithSources = groupQuery
@@ -4623,6 +4657,30 @@ async function handleReset(
   console.log("");
 }
 
+function handleMove(from: string, to: string) {
+  try {
+    const source = resolveTargetToList(from);
+    const target = resolveTargetToList(to);
+    const result = moveContactsBetweenLists(source.filePath, target.filePath);
+    if (!result.success) {
+      console.error(pc.red(`\n❌ Error: ${result.error}\n`));
+      process.exit(1);
+    }
+    console.log(
+      pc.green(
+        `\n✅ Moved ${result.movedCount.toLocaleString()} contact(s) from ${pc.bold(source.label)} to ${pc.bold(target.label)} (${result.targetTotalCount.toLocaleString()} total in target).\n`,
+      ),
+    );
+  } catch (error) {
+    console.error(
+      pc.red(
+        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+    process.exit(1);
+  }
+}
+
 const listsCmd = program
   .command("lists")
   .alias("list")
@@ -4665,6 +4723,13 @@ listsCmd
   .alias("reset")
   .description("Empty contacts from a specific list")
   .action((target: string) => handleReset([target], { list: true }));
+
+listsCmd
+  .command("move <from> <to>")
+  .description(
+    "Move all contacts from one list or room to another, emptying the source",
+  )
+  .action(handleMove);
 
 listsCmd
   .command("stats [targets...]")
@@ -5090,6 +5155,7 @@ program
         process.exit(1);
       }
 
+      const { runWapeSync } = await import("../services/sync");
       const result = await runWapeSync({
         syncId,
         timeoutMs: Math.floor(timeoutSeconds * 1000),

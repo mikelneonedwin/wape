@@ -178,6 +178,10 @@ export function getWapeDb(): Database {
   db.exec("PRAGMA journal_mode = WAL;");
   db.exec("PRAGMA synchronous = NORMAL;");
   db.exec("PRAGMA foreign_keys = ON;");
+  // Batch provenance/list writes random-access this file's indexes; a
+  // page cache that can hold the file keeps those probes off disk.
+  db.exec("PRAGMA cache_size = -65536;");
+  db.exec("PRAGMA mmap_size = 268435456;");
 
   initWapeDbSchema(db);
 
@@ -711,34 +715,27 @@ export function saveContactsToList(
   const now = Date.now();
 
   db.transaction(() => {
-    db.run(
-      "CREATE TEMP TABLE IF NOT EXISTS temp_save_contacts (phone TEXT PRIMARY KEY)",
-    );
-    db.run("DELETE FROM temp_save_contacts");
-
-    const insTemp = db.prepare(
-      "INSERT OR IGNORE INTO temp_save_contacts (phone) VALUES (?)",
-    );
+    const uniquePhones = new Set<string>();
     for (const phone of contacts) {
       const normalized = normalizeNigerianPhoneNumber(phone);
       if (normalized) {
-        insTemp.run(normalized);
+        uniquePhones.add(normalized);
       }
     }
-
-    db.run(
-      "INSERT OR IGNORE INTO contacts (phone, created_at) SELECT phone, ? FROM temp_save_contacts",
-      [now],
-    );
+    insertMissingContacts(db, uniquePhones, now);
+    const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
 
     db.run(`DELETE FROM list_contacts WHERE list_id = ?`, [list.id]);
 
-    db.run(
-      `INSERT OR IGNORE INTO list_contacts (list_id, contact_id)
-       SELECT ?, c.id
-       FROM temp_save_contacts tsc
-       JOIN contacts c ON tsc.phone = c.phone`,
-      [list.id],
+    const sortedContactIds = Array.from(contactIdByPhone.values()).sort(
+      (a, b) => a - b,
+    );
+    insertRowsBatched(
+      db,
+      "list_contacts",
+      "list_id, contact_id",
+      sortedContactIds.map((contactId) => [list.id, contactId]),
+      true,
     );
 
     db.run(`UPDATE lists SET updated_at = ? WHERE id = ?`, [now, list.id]);
@@ -755,36 +752,33 @@ export function addContactsToList(
   let addedCount = 0;
 
   db.transaction(() => {
-    db.run(
-      "CREATE TEMP TABLE IF NOT EXISTS temp_add_contacts (phone TEXT PRIMARY KEY)",
-    );
-    db.run("DELETE FROM temp_add_contacts");
-
-    const insTemp = db.prepare(
-      "INSERT OR IGNORE INTO temp_add_contacts (phone) VALUES (?)",
-    );
+    const uniquePhones = new Set<string>();
     for (const phone of newContacts) {
       const normalized = normalizeNigerianPhoneNumber(phone);
       if (normalized) {
-        insTemp.run(normalized);
+        uniquePhones.add(normalized);
       }
     }
-
-    db.run(
-      "INSERT OR IGNORE INTO contacts (phone, created_at) SELECT phone, ? FROM temp_add_contacts",
-      [now],
-    );
+    insertMissingContacts(db, uniquePhones, now);
+    const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
 
     const beforeRow = db
       .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
       .get(list.id) as { cnt: number };
 
-    db.run(
-      `INSERT OR IGNORE INTO list_contacts (list_id, contact_id)
-       SELECT ?, c.id
-       FROM temp_add_contacts tac
-       JOIN contacts c ON tac.phone = c.phone`,
-      [list.id],
+    const sortedContactIds = Array.from(contactIdByPhone.values()).sort(
+      (a, b) => a - b,
+    );
+    const existingListIds = loadListContactIdSet(db, list.id);
+    const missingContactIds = sortedContactIds.filter(
+      (id) => !existingListIds.has(id),
+    );
+    insertRowsBatched(
+      db,
+      "list_contacts",
+      "list_id, contact_id",
+      missingContactIds.map((contactId) => [list.id, contactId]),
+      true,
     );
 
     const afterRow = db
@@ -804,6 +798,72 @@ export function addContactsToList(
     addedCount,
     totalCount: totalRow.cnt,
   };
+}
+
+export function moveContactsBetweenLists(
+  sourceListName: string,
+  targetListName: string,
+): {
+  success: boolean;
+  error?: string;
+  movedCount: number;
+  targetTotalCount: number;
+} {
+  const db = getWapeDb();
+  const sourceClean = normalizeListName(sourceListName);
+  const targetClean = normalizeListName(targetListName);
+
+  const sourceRow = db
+    .query(`SELECT id FROM lists WHERE name = ?`)
+    .get(sourceClean) as { id: number } | null;
+  if (!sourceRow) {
+    return {
+      success: false,
+      error: `Source list '${sourceClean}' not found.`,
+      movedCount: 0,
+      targetTotalCount: 0,
+    };
+  }
+  if (sourceClean === targetClean) {
+    return {
+      success: false,
+      error: `Source and target are the same list ('${sourceClean}').`,
+      movedCount: 0,
+      targetTotalCount: 0,
+    };
+  }
+
+  const targetList = getOrCreateList(targetClean);
+  const now = Date.now();
+  let movedCount = 0;
+  let targetTotalCount = 0;
+
+  db.transaction(() => {
+    const beforeRow = db
+      .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
+      .get(sourceRow.id) as { cnt: number };
+    movedCount = beforeRow.cnt;
+
+    db.run(
+      `INSERT OR IGNORE INTO list_contacts (list_id, contact_id)
+       SELECT ?, contact_id FROM list_contacts WHERE list_id = ?
+       ORDER BY contact_id`,
+      [targetList.id, sourceRow.id],
+    );
+    db.run(`DELETE FROM list_contacts WHERE list_id = ?`, [sourceRow.id]);
+    db.run(`UPDATE lists SET updated_at = ? WHERE id = ?`, [now, sourceRow.id]);
+    db.run(`UPDATE lists SET updated_at = ? WHERE id = ?`, [
+      now,
+      targetList.id,
+    ]);
+
+    const afterRow = db
+      .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
+      .get(targetList.id) as { cnt: number };
+    targetTotalCount = afterRow.cnt;
+  })();
+
+  return { success: true, movedCount, targetTotalCount };
 }
 
 export function getContactsForGroupJids(groupJids: string[]): Set<string> {
@@ -856,15 +916,14 @@ export function removeContactsFromList(
     );
     db.run("DELETE FROM temp_rem_contacts");
 
-    const insTemp = db.prepare(
-      "INSERT OR IGNORE INTO temp_rem_contacts (phone) VALUES (?)",
-    );
+    const tempRows: (string | number)[][] = [];
     for (const phone of contactsToRemove) {
       const normalized = normalizeNigerianPhoneNumber(phone);
       if (normalized) {
-        insTemp.run(normalized);
+        tempRows.push([normalized]);
       }
     }
+    insertRowsBatched(db, "temp_rem_contacts", "phone", tempRows, true);
 
     const beforeRow = db
       .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
@@ -911,6 +970,125 @@ export interface RecordProvenanceGroupItem {
 }
 
 const GROUP_UPSERT_SQL = `INSERT INTO groups (source_id, jid, subject, community_name, participant_count, participant_count_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(source_id, jid) DO UPDATE SET subject = excluded.subject, community_name = excluded.community_name, participant_count = COALESCE(excluded.participant_count, groups.participant_count), participant_count_at = CASE WHEN excluded.participant_count IS NOT NULL THEN excluded.participant_count_at ELSE groups.participant_count_at END`;
+
+/**
+ * Multi-row VALUES inserts (500 rows per statement). Table/column names
+ * are internal constants only; all values stay parameterized.
+ */
+function insertRowsBatched(
+  db: ReturnType<typeof getWapeDb>,
+  table: string,
+  columns: string,
+  rows: readonly (string | number)[][],
+  ignoreConflicts = false,
+): void {
+  if (rows.length === 0) return;
+  const columnCount = columns.split(",").length;
+  const rowPlaceholders = `(${Array.from({ length: columnCount }, () => "?").join(",")})`;
+  const verb = ignoreConflicts ? "INSERT OR IGNORE" : "INSERT";
+  const chunkSize = 500;
+  for (let i = 0; i < rows.length; i += chunkSize) {
+    const chunk = rows.slice(i, i + chunkSize);
+    const params: (string | number)[] = [];
+    for (const row of chunk) {
+      params.push(...row);
+    }
+    db.run(
+      `${verb} INTO ${table} (${columns}) VALUES ${chunk.map(() => rowPlaceholders).join(",")}`,
+      params,
+    );
+  }
+}
+
+/**
+ * Resolves phone -> contacts.id with one prepared lookup per phone, so
+ * batch writers can stage integer-id rows in JS.
+ */
+function getContactIdsByPhone(
+  db: ReturnType<typeof getWapeDb>,
+  phones: Iterable<string>,
+): Map<string, number> {
+  const getId = db.prepare(`SELECT id FROM contacts WHERE phone = ?`);
+  const byPhone = new Map<string, number>();
+  for (const phone of phones) {
+    const row = getId.get(phone) as { id: number } | null;
+    if (row) {
+      byPhone.set(phone, row.id);
+    }
+  }
+  return byPhone;
+}
+
+/**
+ * Inserts only phones not already in contacts. On repeat scans most
+ * candidates exist, so one phone-set load beats per-phone insert probes.
+ */
+function insertMissingContacts(
+  db: ReturnType<typeof getWapeDb>,
+  uniquePhones: Set<string>,
+  now: number,
+): void {
+  const existingRows = db.query(`SELECT phone FROM contacts`).all() as {
+    phone: string;
+  }[];
+  const existing = new Set(existingRows.map((r) => r.phone));
+  const missing = Array.from(uniquePhones).filter((p) => !existing.has(p));
+  insertRowsBatched(
+    db,
+    "contacts",
+    "phone, created_at",
+    missing.map((phone) => [phone, now]),
+    true,
+  );
+}
+
+/**
+ * Loads existing provenance pairs for one source, grouped by group id, so
+ * batch writers can insert only the pairs that are actually new.
+ */
+function loadExistingCgsByGroup(
+  db: ReturnType<typeof getWapeDb>,
+  sourceId: number,
+): Map<number, Set<number>> {
+  const rows = db
+    .query(
+      `SELECT cgs.contact_id AS contact_id, cgs.group_id AS group_id
+       FROM contact_group_sources cgs
+       JOIN groups g ON g.id = cgs.group_id
+       WHERE g.source_id = ?`,
+    )
+    .all(sourceId) as { contact_id: number; group_id: number }[];
+  const byGroup = new Map<number, Set<number>>();
+  for (const row of rows) {
+    let set = byGroup.get(row.group_id);
+    if (!set) {
+      set = new Set<number>();
+      byGroup.set(row.group_id, set);
+    }
+    set.add(row.contact_id);
+  }
+  return byGroup;
+}
+
+function filterMissingCgsRows(
+  rows: (string | number)[][],
+  existingByGroup: Map<number, Set<number>>,
+): (string | number)[][] {
+  return rows.filter(
+    ([contactId, groupId]) =>
+      !existingByGroup.get(groupId as number)?.has(contactId as number),
+  );
+}
+
+function loadListContactIdSet(
+  db: ReturnType<typeof getWapeDb>,
+  listId: number,
+): Set<number> {
+  const rows = db
+    .query(`SELECT contact_id FROM list_contacts WHERE list_id = ?`)
+    .all(listId) as { contact_id: number }[];
+  return new Set(rows.map((r) => r.contact_id));
+}
 
 /**
  * Normalizes a participant count coming from a backup or a sync peer to a
@@ -967,14 +1145,14 @@ export function recordScanProvenance(options: {
       sourceId = sourceRow.id;
     }
 
-    db.run(
-      "CREATE TEMP TABLE IF NOT EXISTS temp_prov_phones (jid TEXT, phone TEXT)",
+    // Rows are staged in JS and written with batched inserts (see
+    // syncRoomsBatchToStore for the same pattern).
+    const provRows: { jid: string; phone: string }[] = [];
+    const uniquePhones = new Set<string>();
+    const getGroupStmt = db.prepare(
+      "SELECT id FROM groups WHERE source_id = ? AND jid = ?",
     );
-    db.run("DELETE FROM temp_prov_phones");
-
-    const insProvTemp = db.prepare(
-      "INSERT INTO temp_prov_phones (jid, phone) VALUES (?, ?)",
-    );
+    const groupIdByJid = new Map<string, number>();
 
     for (const group of options.groups) {
       const participantCount = sanitizeParticipantCount(group.participantCount);
@@ -986,27 +1164,40 @@ export function recordScanProvenance(options: {
         participantCount,
         participantCount !== null ? now : null,
       );
+      const gRow = getGroupStmt.get(sourceId, group.jid) as { id: number };
+      groupIdByJid.set(group.jid, gRow.id);
 
       for (const rawPhone of group.phones) {
         const normalized = normalizeNigerianPhoneNumber(rawPhone);
         if (normalized) {
-          insProvTemp.run(group.jid, normalized);
+          provRows.push({ jid: group.jid, phone: normalized });
+          uniquePhones.add(normalized);
         }
       }
     }
 
-    db.run(
-      "INSERT OR IGNORE INTO contacts (phone, created_at) SELECT DISTINCT phone, ? FROM temp_prov_phones",
-      [now],
-    );
+    insertMissingContacts(db, uniquePhones, now);
+    const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
 
-    db.run(
-      `INSERT OR IGNORE INTO contact_group_sources (contact_id, group_id)
-       SELECT c.id, g.id
-       FROM temp_prov_phones tpp
-       JOIN groups g ON tpp.jid = g.jid AND g.source_id = ?
-       JOIN contacts c ON tpp.phone = c.phone`,
-      [sourceId],
+    const cgsRows: (string | number)[][] = [];
+    for (const row of provRows) {
+      const contactId = contactIdByPhone.get(row.phone);
+      const groupId = groupIdByJid.get(row.jid);
+      if (contactId !== undefined && groupId !== undefined) {
+        cgsRows.push([contactId, groupId]);
+      }
+    }
+    cgsRows.sort(
+      (a, b) =>
+        (a[0] as number) - (b[0] as number) ||
+        (a[1] as number) - (b[1] as number),
+    );
+    insertRowsBatched(
+      db,
+      "contact_group_sources",
+      "contact_id, group_id",
+      filterMissingCgsRows(cgsRows, loadExistingCgsByGroup(db, sourceId)),
+      true,
     );
   })();
 
@@ -1045,30 +1236,26 @@ export function syncRoomsBatchToStore(options: {
   const results = new Map<string, BatchRoomScanResult>();
 
   db.transaction(() => {
-    // 1. Set up temporary tables
-    db.run(
-      "CREATE TEMP TABLE IF NOT EXISTS temp_gp (jid_row_id INTEGER, phone TEXT)",
-    );
-    db.run("DELETE FROM temp_gp");
-
-    const insTemp = db.prepare(
-      "INSERT INTO temp_gp (jid_row_id, phone) VALUES (?, ?)",
-    );
-
+    // 1. Collect (jidRowId, phone) rows and the deduplicated phone set in
+    // JS; all joins below stage integer-id rows in JS and write them with
+    // batched multi-row inserts, instead of materializing temp tables and
+    // re-joining them on phone strings in SQL.
+    const contactRows: { jidRowId: number; phone: string }[] = [];
+    const uniquePhones = new Set<string>();
     for (const g of options.provenanceGroups) {
       for (const rawPhone of g.phones) {
         const normalized = normalizeNigerianPhoneNumber(rawPhone);
         if (normalized) {
-          insTemp.run(g.jidRowId, normalized);
+          contactRows.push({ jidRowId: g.jidRowId, phone: normalized });
+          uniquePhones.add(normalized);
         }
       }
     }
 
-    // 2. Insert all newly discovered Nigerian contacts in one operation
-    db.run(
-      "INSERT OR IGNORE INTO contacts (phone, created_at) SELECT DISTINCT phone, ? FROM temp_gp",
-      [now],
-    );
+    // 2. Insert all newly discovered Nigerian contacts directly from the
+    // deduplicated set, then resolve phone -> contact_id once in JS.
+    insertMissingContacts(db, uniquePhones, now);
+    const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
 
     // 3. Resolve or insert source
     let sourceId: number;
@@ -1097,19 +1284,12 @@ export function syncRoomsBatchToStore(options: {
       ).id;
     }
 
-    // 4. Map WhatsApp JID row IDs to SQLite group IDs
-    db.run(
-      "CREATE TEMP TABLE IF NOT EXISTS temp_jm (jid_row_id INTEGER PRIMARY KEY, group_id INTEGER)",
-    );
-    db.run("DELETE FROM temp_jm");
-
+    // 4. Upsert groups and map WhatsApp JID row IDs to SQLite group IDs in JS
     const insertGroupStmt = db.prepare(GROUP_UPSERT_SQL);
     const getGroupStmt = db.prepare(
       "SELECT id FROM groups WHERE source_id = ? AND jid = ?",
     );
-    const insJidMap = db.prepare(
-      "INSERT INTO temp_jm (jid_row_id, group_id) VALUES (?, ?)",
-    );
+    const groupIdByJidRowId = new Map<number, number>();
 
     for (const g of options.provenanceGroups) {
       const participantCount = sanitizeParticipantCount(g.participantCount);
@@ -1122,44 +1302,61 @@ export function syncRoomsBatchToStore(options: {
         participantCount !== null ? now : null,
       );
       const gRow = getGroupStmt.get(sourceId, g.jid) as { id: number };
-      insJidMap.run(g.jidRowId, gRow.id);
+      groupIdByJidRowId.set(g.jidRowId, gRow.id);
     }
 
-    // 5. Connect contacts to group provenance in one operation
-    db.run(`
-      INSERT OR IGNORE INTO contact_group_sources (contact_id, group_id)
-      SELECT c.id, jm.group_id
-      FROM temp_gp tgp
-      JOIN temp_jm jm ON tgp.jid_row_id = jm.jid_row_id
-      JOIN contacts c ON tgp.phone = c.phone
-    `);
-
-    // 6. Connect room active group contacts to lists
-    db.run(
-      "CREATE TEMP TABLE IF NOT EXISTS temp_rj (jid_row_id INTEGER PRIMARY KEY)",
+    // 5. Connect contacts to group provenance. Rows are sorted by the
+    // (contact_id, group_id) primary key so inserts land sequentially
+    // instead of at random B-tree positions.
+    const cgsRows: (string | number)[][] = [];
+    for (const row of contactRows) {
+      const contactId = contactIdByPhone.get(row.phone);
+      const groupId = groupIdByJidRowId.get(row.jidRowId);
+      if (contactId !== undefined && groupId !== undefined) {
+        cgsRows.push([contactId, groupId]);
+      }
+    }
+    cgsRows.sort(
+      (a, b) =>
+        (a[0] as number) - (b[0] as number) ||
+        (a[1] as number) - (b[1] as number),
     );
-    const insRoomJid = db.prepare(
-      "INSERT OR IGNORE INTO temp_rj (jid_row_id) VALUES (?)",
+    insertRowsBatched(
+      db,
+      "contact_group_sources",
+      "contact_id, group_id",
+      filterMissingCgsRows(cgsRows, loadExistingCgsByGroup(db, sourceId)),
+      true,
     );
 
+    // 6. Connect room active group contacts to lists (deduplicated per
+    // room in JS from the same staged rows)
     for (const roomItem of options.rooms) {
       const list = getOrCreateList(roomItem.targetListName);
       const beforeRow = db
         .query("SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?")
         .get(list.id) as { cnt: number };
 
-      db.run("DELETE FROM temp_rj");
-      for (const jid of roomItem.activeJidRowIds) {
-        insRoomJid.run(jid);
+      const roomJidSet = new Set(roomItem.activeJidRowIds);
+      const roomContactIds = new Set<number>();
+      for (const row of contactRows) {
+        if (!roomJidSet.has(row.jidRowId)) continue;
+        const contactId = contactIdByPhone.get(row.phone);
+        if (contactId !== undefined) {
+          roomContactIds.add(contactId);
+        }
       }
-
-      db.run(
-        `INSERT OR IGNORE INTO list_contacts (list_id, contact_id)
-         SELECT DISTINCT ?, c.id
-         FROM temp_gp tgp
-         JOIN temp_rj rj ON tgp.jid_row_id = rj.jid_row_id
-         JOIN contacts c ON tgp.phone = c.phone`,
-        [list.id],
+      const sortedContactIds = Array.from(roomContactIds).sort((a, b) => a - b);
+      const existingListIds = loadListContactIdSet(db, list.id);
+      const missingContactIds = sortedContactIds.filter(
+        (id) => !existingListIds.has(id),
+      );
+      insertRowsBatched(
+        db,
+        "list_contacts",
+        "list_id, contact_id",
+        missingContactIds.map((contactId) => [list.id, contactId]),
+        true,
       );
 
       db.run("UPDATE lists SET updated_at = ? WHERE id = ?", [now, list.id]);
@@ -1228,35 +1425,10 @@ export function searchOneoffGroups(
   const db = getWapeDb();
   const cleanQuery = normalizeGroupSearchText(query ?? "");
 
-  let sql = `
-    SELECT 
-      g.jid,
-      g.subject,
-      g.community_name as communityName,
-      GROUP_CONCAT(DISTINCT s.label) as rawLabels,
-      s.owner_phone as ownerPhone,
-      MAX(s.scanned_at) as scannedAt,
-      (SELECT COUNT(DISTINCT cgs.contact_id)
-       FROM contact_group_sources cgs
-       JOIN groups g2 ON g2.id = cgs.group_id
-       JOIN sources s2 ON s2.id = g2.source_id
-       WHERE g2.jid = g.jid AND s2.type = 'oneoff'
-      ) as memberCount
-    FROM groups g
-    JOIN sources s ON s.id = g.source_id
-    WHERE s.type = 'oneoff'
-  `;
-
-  sql += ` GROUP BY g.jid`;
-
-  if (options?.rank) {
-    sql += ` ORDER BY memberCount DESC, scannedAt DESC, g.subject ASC`;
-  } else {
-    sql += ` ORDER BY scannedAt DESC, g.subject ASC`;
-  }
-
-  const params: (string | number)[] = [];
-
+  // Light rows first (labels only). Member counts are then computed in one
+  // grouped query restricted to the groups that survive the name filter,
+  // instead of a correlated COUNT subquery over contact_group_sources for
+  // every one-off group on every search.
   interface RawRow {
     jid: string;
     subject: string;
@@ -1264,11 +1436,27 @@ export function searchOneoffGroups(
     rawLabels: string | null;
     ownerPhone: string | null;
     scannedAt: number;
-    memberCount: number;
   }
 
-  const rows = db.query(sql).all(...params) as RawRow[];
-  const mapped = rows.map((r) => {
+  const rows = db
+    .query(
+      `
+    SELECT
+      g.jid,
+      g.subject,
+      g.community_name as communityName,
+      GROUP_CONCAT(DISTINCT s.label) as rawLabels,
+      s.owner_phone as ownerPhone,
+      MAX(s.scanned_at) as scannedAt
+    FROM groups g
+    JOIN sources s ON s.id = g.source_id
+    WHERE s.type = 'oneoff'
+    GROUP BY g.jid
+  `,
+    )
+    .all() as RawRow[];
+
+  const mapped: OneoffSearchResultItem[] = rows.map((r) => {
     const labels = r.rawLabels
       ? r.rawLabels
           .split(",")
@@ -1282,7 +1470,7 @@ export function searchOneoffGroups(
       labels,
       ownerPhone: r.ownerPhone,
       scannedAt: r.scannedAt,
-      memberCount: Number(r.memberCount),
+      memberCount: 0,
     };
   });
 
@@ -1291,6 +1479,43 @@ export function searchOneoffGroups(
         matchesGroupSearchTokens([r.subject, r.communityName], cleanQuery),
       )
     : mapped;
+
+  if (filtered.length > 0) {
+    const placeholders = filtered.map(() => "?").join(",");
+    const countRows = db
+      .query(
+        `SELECT g.jid AS jid, COUNT(DISTINCT cgs.contact_id) AS cnt
+         FROM groups g
+         JOIN sources s ON s.id = g.source_id
+         JOIN contact_group_sources cgs ON cgs.group_id = g.id
+         WHERE s.type = 'oneoff' AND g.jid IN (${placeholders})
+         GROUP BY g.jid`,
+      )
+      .all(...filtered.map((r) => r.jid)) as { jid: string; cnt: number }[];
+    const countsByJid = new Map<string, number>();
+    for (const row of countRows) {
+      countsByJid.set(row.jid, Number(row.cnt));
+    }
+    for (const item of filtered) {
+      item.memberCount = countsByJid.get(item.jid) ?? 0;
+    }
+  }
+
+  // Binary (code-unit) subject order, matching the SQL ORDER BY this
+  // replaces; localeCompare would order mixed-case subjects differently.
+  const subjectAsc = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  if (options?.rank) {
+    filtered.sort(
+      (a, b) =>
+        b.memberCount - a.memberCount ||
+        b.scannedAt - a.scannedAt ||
+        subjectAsc(a.subject, b.subject),
+    );
+  } else {
+    filtered.sort(
+      (a, b) => b.scannedAt - a.scannedAt || subjectAsc(a.subject, b.subject),
+    );
+  }
 
   if (options?.limit && options.limit > 0) {
     return filtered.slice(0, options.limit);
@@ -1339,6 +1564,7 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
   if (!cleanQuery) return [];
 
   interface RawHistoryRow {
+    group_id: number;
     jid: string;
     subject: string;
     community_name: string | null;
@@ -1353,6 +1579,7 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
   const rows = db
     .query(
       `SELECT
+         g.id AS group_id,
          g.jid,
          g.subject,
          g.community_name,
@@ -1471,17 +1698,30 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
     }
   }
 
+  // Contact counts are aggregated by group_id using the
+  // contact_group_sources(group_id) index. The previous queries filtered
+  // contact_group_sources on LOWER(groups.jid), which cannot use an index
+  // and forced a full scan of that (large) table per lookup. Group rows are
+  // first expanded to every row sharing a matched JID (a group scanned
+  // under a different subject in another source still counts), which is a
+  // cheap scan of the small groups table.
   const jidKeys = Array.from(byJid.keys());
-  const placeholders = jidKeys.map(() => "?").join(",");
+  const groupIdRows = db
+    .query(
+      `SELECT id FROM groups WHERE LOWER(jid) IN (${jidKeys.map(() => "?").join(",")})`,
+    )
+    .all(...jidKeys) as { id: number }[];
+  const groupIds = groupIdRows.map((r) => r.id);
+  const placeholders = groupIds.map(() => "?").join(",");
   const contactRows = db
     .query(
       `SELECT LOWER(g.jid) AS jid, COUNT(DISTINCT cgs.contact_id) AS cnt
        FROM contact_group_sources cgs
        JOIN groups g ON g.id = cgs.group_id
-       WHERE LOWER(g.jid) IN (${placeholders})
+       WHERE cgs.group_id IN (${placeholders})
        GROUP BY LOWER(g.jid)`,
     )
-    .all(...jidKeys) as { jid: string; cnt: number }[];
+    .all(...groupIds) as { jid: string; cnt: number }[];
   for (const row of contactRows) {
     const item = byJid.get(row.jid.toLowerCase());
     if (item) item.recordedContactCount = Number(row.cnt);
@@ -1493,10 +1733,10 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
        FROM contact_group_sources cgs
        JOIN groups g ON g.id = cgs.group_id
        JOIN sources s ON s.id = g.source_id
-       WHERE LOWER(g.jid) IN (${placeholders})
+       WHERE cgs.group_id IN (${placeholders})
        GROUP BY LOWER(g.jid), s.type, s.label`,
     )
-    .all(...jidKeys) as {
+    .all(...groupIds) as {
     jid: string;
     source_type: string;
     source_label: string;
@@ -1697,31 +1937,55 @@ export function getContactProvenance(phone: string): ContactProvenance | null {
 /**
  * Room Store API
  */
-export function getRooms(): Room[] {
-  const db = getWapeDb();
-  interface RoomRow {
-    id: string;
-    target_list: string | null;
-    created_at: number;
-    updated_at: number;
-  }
-  const roomRows = db
-    .query(
-      `SELECT id, target_list, created_at, updated_at FROM rooms ORDER BY id ASC`,
-    )
-    .all() as RoomRow[];
+interface RoomTableRow {
+  id: string;
+  target_list: string | null;
+  created_at: number;
+  updated_at: number;
+}
 
-  interface GroupRow {
-    room_id: string;
-    group_id: string;
-    group_name: string;
-    sort_order: number;
+interface RoomGroupTableRow {
+  room_id: string;
+  group_id: string;
+  group_name: string;
+  sort_order: number;
+}
+
+// getRooms is called repeatedly within a single command (provenance lookups,
+// link formatting, room resolution), so the raw room rows are cached for the
+// process and rebuilt into Room objects per call. Every room mutation in
+// this module invalidates the cache, so callers never see stale rooms.
+let cachedRoomsRows: {
+  roomRows: RoomTableRow[];
+  groupRows: RoomGroupTableRow[];
+} | null = null;
+let cachedRoomsDbPath: string | null = null;
+
+export function invalidateRoomsCache(): void {
+  cachedRoomsRows = null;
+  cachedRoomsDbPath = null;
+}
+
+export function getRooms(): Room[] {
+  const dbPath = getWapeDbFile();
+  if (!cachedRoomsRows || cachedRoomsDbPath !== dbPath) {
+    const db = getWapeDb();
+    const roomRows = db
+      .query(
+        `SELECT id, target_list, created_at, updated_at FROM rooms ORDER BY id ASC`,
+      )
+      .all() as RoomTableRow[];
+
+    const groupRows = db
+      .query(
+        `SELECT room_id, group_id, group_name, sort_order FROM room_groups ORDER BY sort_order ASC`,
+      )
+      .all() as RoomGroupTableRow[];
+
+    cachedRoomsRows = { roomRows, groupRows };
+    cachedRoomsDbPath = dbPath;
   }
-  const groupRows = db
-    .query(
-      `SELECT room_id, group_id, group_name, sort_order FROM room_groups ORDER BY sort_order ASC`,
-    )
-    .all() as GroupRow[];
+  const { roomRows, groupRows } = cachedRoomsRows;
 
   const groupsByRoom = new Map<
     string,
@@ -1769,10 +2033,33 @@ function roomGroupIdKeys(rawId: string | number): string[] {
   return [idString, `${idString}@g.us`, `${idString}@s.whatsapp.net`];
 }
 
-export function isGroupInRoom(group: { jid: string }, room: Room) {
-  const groupJid = group.jid.toLowerCase();
+// Per-room lookup keys are built once instead of re-derived for every group
+// checked against the room. The cache validates against a fingerprint of
+// the room's full id list, so any in-place edit to the ids rebuilds the set.
+const roomKeySetCache = new WeakMap<
+  Room,
+  { fingerprint: string; keys: Set<string> }
+>();
+
+function roomKeySet(room: Room): Set<string> {
   const ids = room.groupIds ?? room.groupJidRowIds ?? [];
-  return ids.some((rawId) => roomGroupIdKeys(rawId).includes(groupJid));
+  const fingerprint = ids.join("\u0001");
+  const cached = roomKeySetCache.get(room);
+  if (cached && cached.fingerprint === fingerprint) {
+    return cached.keys;
+  }
+  const keys = new Set<string>();
+  for (const rawId of ids) {
+    for (const key of roomGroupIdKeys(rawId)) {
+      keys.add(key);
+    }
+  }
+  roomKeySetCache.set(room, { fingerprint, keys });
+  return keys;
+}
+
+export function isGroupInRoom(group: { jid: string }, room: Room) {
+  return roomKeySet(room).has(group.jid.toLowerCase());
 }
 
 export function saveRoom(room: Room): void {
@@ -1806,6 +2093,7 @@ export function saveRoom(room: Room): void {
       );
     }
   })();
+  invalidateRoomsCache();
 }
 
 export function clearListContacts(listName: string): {
@@ -1860,6 +2148,7 @@ export function clearRoomGroups(roomId: string): {
     db.run(`DELETE FROM room_groups WHERE room_id = ?`, [cleanId]);
     db.run(`UPDATE rooms SET updated_at = ? WHERE id = ?`, [now, cleanId]);
   })();
+  invalidateRoomsCache();
 
   return { success: true, clearedGroupsCount };
 }
@@ -1868,6 +2157,9 @@ export function deleteRoom(id: string): boolean {
   const db = getWapeDb();
   const roomId = id.trim().toLowerCase();
   const res = db.run(`DELETE FROM rooms WHERE id = ?`, [roomId]);
+  if (res.changes > 0) {
+    invalidateRoomsCache();
+  }
   return res.changes > 0;
 }
 
@@ -1947,6 +2239,7 @@ export function renameRoomId(
     }
   })();
 
+  invalidateRoomsCache();
   return { success: true, listRenamed };
 }
 
