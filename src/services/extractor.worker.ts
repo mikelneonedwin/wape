@@ -159,15 +159,11 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
   }
 
   const placeholders = jids.map(() => "?").join(",");
-  let messageRows: {
-    groupJidRowId: number;
-    messageCount: number;
-    inviteTexts: string | null;
-  }[] = [];
-  try {
-    messageRows = db
-      .query(
-        `SELECT
+  // No local fallback here: a failure must report back so the caller runs
+  // its sequential path, which has the invite-only fallback query.
+  const messageRows = db
+    .query(
+      `SELECT
            c.jid_row_id as groupJidRowId,
            SUM(
              CASE
@@ -181,11 +177,12 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
          INNER JOIN chat c ON m.chat_row_id = c._id
          WHERE c.jid_row_id IN (${placeholders})
          GROUP BY c.jid_row_id`,
-      )
-      .all(cutoffSeconds, nowSeconds, ...jids) as typeof messageRows;
-  } catch {
-    messageRows = [];
-  }
+    )
+    .all(cutoffSeconds, nowSeconds, ...jids) as {
+    groupJidRowId: number;
+    messageCount: number;
+    inviteTexts: string | null;
+  }[];
 
   const messagesByGroup = new Map<number, number>();
   const invitesByGroup = new Map<number, string[]>();

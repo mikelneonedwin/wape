@@ -818,7 +818,7 @@ export function getOwnerJidRowIds(db: AppDatabase): Set<number> {
         .query<{ _id: number }, []>(
           `SELECT _id FROM (
              SELECT _id,
-               replace(replace(replace(user, '+', ''), '-', ''), ' ', '') AS cleaned
+               replace(replace(replace(replace(replace(replace(user, '+', ''), '-', ''), ' ', ''), '.', ''), '(', ''), ')', '') AS cleaned
              FROM jid
              WHERE server = 's.whatsapp.net'
            )
@@ -1948,16 +1948,46 @@ async function tryParallelGroupChunks<T>(
   return results.flat() as T[];
 }
 
+// Worker results are validated before use: a malformed row must fall back
+// to the sequential query rather than silently zero out real counts.
+function rowsHaveNumericFields(rows: object[], fields: string[]): boolean {
+  return rows.every((row) =>
+    fields.every(
+      (field) => typeof (row as Record<string, unknown>)[field] === "number",
+    ),
+  );
+}
+
 async function tryParallelBatchStats(
   db: AppDatabase,
   jids: number[],
   recentCutoff: number,
 ): Promise<BatchStatsRow[] | null> {
-  return tryParallelGroupChunks<BatchStatsRow>(db, jids, 64, (chunk) => ({
-    kind: "exitable-batch",
-    jids: chunk,
-    recentCutoff,
-  }));
+  const rows = await tryParallelGroupChunks<BatchStatsRow>(
+    db,
+    jids,
+    64,
+    (chunk) => ({
+      kind: "exitable-batch",
+      jids: chunk,
+      recentCutoff,
+    }),
+  );
+  if (
+    !rows ||
+    !rowsHaveNumericFields(rows, [
+      "jidRowId",
+      "total",
+      "systemCount",
+      "textCount",
+      "linkCount",
+      "recentTotal",
+      "recentSystem",
+    ])
+  ) {
+    return null;
+  }
+  return rows;
 }
 
 interface ParallelRankRow {
@@ -1976,12 +2006,27 @@ async function tryParallelRank(
   cutoffSeconds: number,
   nowSeconds: number,
 ): Promise<ParallelRankRow[] | null> {
-  return tryParallelGroupChunks<ParallelRankRow>(
+  const rows = await tryParallelGroupChunks<ParallelRankRow>(
     db,
     groups.map((g) => g.jidRowId),
     32,
     (chunk) => ({ kind: "rank-chunk", jids: chunk, cutoffSeconds, nowSeconds }),
   );
+  if (
+    !rows ||
+    !rowsHaveNumericFields(rows, [
+      "groupJidRowId",
+      "totalMembers",
+      "nigerianCount",
+      "newMembers",
+      "newNigerianCount",
+      "messageCount",
+    ]) ||
+    !rows.every((row) => Array.isArray(row.inviteCodes))
+  ) {
+    return null;
+  }
+  return rows;
 }
 
 interface ParallelDemographicsRow {
@@ -1996,12 +2041,25 @@ async function tryParallelDemographics(
   db: AppDatabase,
   jids: number[],
 ): Promise<ParallelDemographicsRow[] | null> {
-  return tryParallelGroupChunks<ParallelDemographicsRow>(
+  const rows = await tryParallelGroupChunks<ParallelDemographicsRow>(
     db,
     jids,
     32,
     (chunk) => ({ kind: "demographics-chunk", jids: chunk }),
   );
+  if (
+    !rows ||
+    !rowsHaveNumericFields(rows, [
+      "groupJidRowId",
+      "total",
+      "nigerian",
+      "nonNigerian",
+      "unmapped",
+    ])
+  ) {
+    return null;
+  }
+  return rows;
 }
 
 export async function auditExitableGroups(
