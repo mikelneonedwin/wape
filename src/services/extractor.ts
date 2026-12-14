@@ -1,12 +1,16 @@
-import { sql } from "drizzle-orm";
 import type { AppDatabase } from "../db";
-import { jids } from "../db/schema";
 import {
   normalizeNigerianPhoneNumber,
   normalizeOwnerPhoneNumber,
 } from "./phone";
 import { saveRoom, type Room } from "./wape-store";
 import { parseDateRange, type ExportFilterOptions } from "./chat-exporter";
+import {
+  chunkRoundRobin,
+  runWorkerChunks,
+  workerCpuCount,
+  workerDbPath,
+} from "./worker-runner";
 
 export interface GroupSummary {
   jidRowId: number;
@@ -294,6 +298,45 @@ export async function fetchAllGroups(
     }
   }
 
+  // Reverse index (user -> communities) so containment scoring counts
+  // overlaps in one pass per group; ties keep earliest-inserted community.
+  const communityOrder = new Map<string, number>();
+  const userCommunitiesMap = new Map<number, Set<string>>();
+  for (const [commName, members] of communityParticipantsMap.entries()) {
+    communityOrder.set(commName, communityOrder.size);
+    for (const userJidRowId of members) {
+      let comms = userCommunitiesMap.get(userJidRowId);
+      if (!comms) {
+        comms = new Set<string>();
+        userCommunitiesMap.set(userJidRowId, comms);
+      }
+      comms.add(commName);
+    }
+  }
+
+  const addGroupToCommunity = (
+    communityName: string,
+    participants: number[],
+  ) => {
+    let cSet = communityParticipantsMap.get(communityName);
+    if (!cSet) {
+      cSet = new Set<number>();
+      communityParticipantsMap.set(communityName, cSet);
+      communityOrder.set(communityName, communityOrder.size);
+    }
+    for (const userJidRowId of participants) {
+      if (!cSet.has(userJidRowId)) {
+        cSet.add(userJidRowId);
+        let comms = userCommunitiesMap.get(userJidRowId);
+        if (!comms) {
+          comms = new Set<string>();
+          userCommunitiesMap.set(userJidRowId, comms);
+        }
+        comms.add(communityName);
+      }
+    }
+  };
+
   const validGroups: GroupSummary[] = [];
 
   for (const g of groupRows) {
@@ -324,22 +367,32 @@ export async function fetchAllGroups(
       const participants = groupParticipantsMap.get(g.jidRowId) || [];
       let bestComm: string | null = null;
       let bestScore = 0;
-      let bestRatio = 0;
+      let bestOrder = Infinity;
 
-      for (const [commNameKey, commSet] of communityParticipantsMap.entries()) {
-        let matches = 0;
-        for (const p of participants) {
-          if (commSet.has(p)) matches++;
+      if (participants.length > 0) {
+        const overlapCounts = new Map<string, number>();
+        for (const userJidRowId of participants) {
+          const comms = userCommunitiesMap.get(userJidRowId);
+          if (!comms) continue;
+          for (const commNameKey of comms) {
+            overlapCounts.set(
+              commNameKey,
+              (overlapCounts.get(commNameKey) ?? 0) + 1,
+            );
+          }
         }
-        const ratio =
-          participants.length > 0 ? matches / participants.length : 0;
-        if (
-          ratio >= 0.4 &&
-          (matches > bestScore || (matches === bestScore && ratio > bestRatio))
-        ) {
-          bestScore = matches;
-          bestRatio = ratio;
-          bestComm = commNameKey;
+        for (const [commNameKey, matches] of overlapCounts.entries()) {
+          const ratio = matches / participants.length;
+          if (ratio < 0.4) continue;
+          const order = communityOrder.get(commNameKey) ?? Infinity;
+          if (
+            matches > bestScore ||
+            (matches === bestScore && order < bestOrder)
+          ) {
+            bestScore = matches;
+            bestOrder = order;
+            bestComm = commNameKey;
+          }
         }
       }
 
@@ -351,15 +404,10 @@ export async function fetchAllGroups(
 
     // Add subgroup participants to the community membership set
     if (communityName) {
-      let cSet = communityParticipantsMap.get(communityName);
-      if (!cSet) {
-        cSet = new Set<number>();
-        communityParticipantsMap.set(communityName, cSet);
-      }
-      const participants = groupParticipantsMap.get(g.jidRowId) || [];
-      for (const p of participants) {
-        cSet.add(p);
-      }
+      addGroupToCommunity(
+        communityName,
+        groupParticipantsMap.get(g.jidRowId) || [],
+      );
     }
 
     const isStandalone = !communityName && (groupType === 0 || !groupType);
@@ -671,17 +719,14 @@ export async function detectWhatsAppOwnerPhone(
 ): Promise<string | null> {
   // 1. WhatsApp JID type 11 (JID_TYPE_USER_SELF)
   try {
-    const selfJidRows = await db
-      .select({
-        user: jids.user,
-        server: jids.server,
-      })
-      .from(jids)
-      .where(sql`${jids.type} = 11 AND ${jids.server} = 's.whatsapp.net'`)
-      .limit(1);
+    const selfJidRow = db.$client
+      .query<{ user: string | null }, []>(
+        `SELECT user FROM jid WHERE type = 11 AND server = 's.whatsapp.net' LIMIT 1`,
+      )
+      .get();
 
-    if (selfJidRows.length > 0 && selfJidRows[0]?.user) {
-      const normalized = normalizeOwnerPhoneNumber(selfJidRows[0].user);
+    if (selfJidRow?.user) {
+      const normalized = normalizeOwnerPhoneNumber(selfJidRow.user);
       if (normalized) return normalized;
     }
   } catch {
@@ -763,22 +808,38 @@ export function getOwnerJidRowIds(db: AppDatabase): Set<number> {
   }
 
   // 3. Fallback for mock test / legacy databases where type 11 is not set:
-  // If there's a jid row with Nigerian phone number, identify it as owner
+  // If there's a jid row with Nigerian phone number, identify it as owner.
+  // The Nigerian-number predicate runs in SQL (same digit rules as
+  // normalizeNigerianPhoneNumber) so the whole jid table is not loaded into
+  // memory just to find the first match in scan order.
   if (ownerRowIds.size === 0) {
     try {
-      const rows = db.$client
-        .query<{ _id: number; user: string }, []>(
-          `SELECT _id, user FROM jid WHERE server = 's.whatsapp.net'`,
+      const firstNigerian = db.$client
+        .query<{ _id: number }, []>(
+          `SELECT _id FROM (
+             SELECT _id,
+               replace(replace(replace(replace(replace(replace(user, '+', ''), '-', ''), ' ', ''), '.', ''), '(', ''), ')', '') AS cleaned
+             FROM jid
+             WHERE server = 's.whatsapp.net'
+           )
+           WHERE cleaned NOT GLOB '*[^0-9]*'
+             AND ((length(cleaned) = 13 AND substr(cleaned, 1, 3) = '234' AND substr(cleaned, 4, 1) IN ('7', '8', '9'))
+               OR (length(cleaned) = 11 AND substr(cleaned, 1, 1) = '0' AND substr(cleaned, 2, 1) IN ('7', '8', '9'))
+               OR (length(cleaned) = 10 AND substr(cleaned, 1, 1) IN ('7', '8', '9')))
+           LIMIT 1`,
         )
-        .all();
-      for (const r of rows) {
-        if (normalizeNigerianPhoneNumber(r.user)) {
-          ownerRowIds.add(r._id);
-          break;
+        .get();
+      if (firstNigerian?._id) {
+        ownerRowIds.add(firstNigerian._id);
+      } else {
+        const firstRow = db.$client
+          .query<{ _id: number }, []>(
+            `SELECT _id FROM jid WHERE server = 's.whatsapp.net' LIMIT 1`,
+          )
+          .get();
+        if (firstRow?._id) {
+          ownerRowIds.add(firstRow._id);
         }
-      }
-      if (ownerRowIds.size === 0 && rows.length > 0 && rows[0]?._id) {
-        ownerRowIds.add(rows[0]._id);
       }
     } catch {
       // JID table may not exist
@@ -999,9 +1060,14 @@ export async function extractWhatsAppGroupLinksWithSources(
     groupType: number | null;
   };
 
-  let messageRows: LinkMessageRow[];
+  // Rows are streamed through an iterator instead of materialized into one
+  // array first, so backups with many matching messages use bounded memory
+  // and the `last` limit below can stop reading early.
+  let messageRowIter: Iterable<LinkMessageRow>;
   try {
-    messageRows = db.$client.query(sql).all(...params) as LinkMessageRow[];
+    messageRowIter = db.$client
+      .query(sql)
+      .iterate(...params) as Iterable<LinkMessageRow>;
   } catch {
     // Fallback if joined tables or specific columns fail in non-standard/legacy schemas
     try {
@@ -1018,7 +1084,9 @@ export async function extractWhatsAppGroupLinksWithSources(
         WHERE m.text_data LIKE '%chat.whatsapp.com%'
         ORDER BY m.timestamp DESC, m._id DESC
       `;
-      messageRows = db.$client.query(fallbackSql).all() as LinkMessageRow[];
+      messageRowIter = db.$client
+        .query(fallbackSql)
+        .iterate() as Iterable<LinkMessageRow>;
     } catch {
       const basicSql = `
         SELECT 
@@ -1032,7 +1100,9 @@ export async function extractWhatsAppGroupLinksWithSources(
         WHERE text_data LIKE '%chat.whatsapp.com%'
         ORDER BY timestamp DESC, _id DESC
       `;
-      messageRows = db.$client.query(basicSql).all() as LinkMessageRow[];
+      messageRowIter = db.$client
+        .query(basicSql)
+        .iterate() as Iterable<LinkMessageRow>;
     }
   }
 
@@ -1045,7 +1115,7 @@ export async function extractWhatsAppGroupLinksWithSources(
       : filterOpts.last
     : undefined;
 
-  for (const row of messageRows) {
+  for (const row of messageRowIter) {
     if (!row.textData) continue;
     let match: RegExpExecArray | null;
     while ((match = linkRegex.exec(row.textData)) !== null) {
@@ -1127,9 +1197,9 @@ export async function extractWhatsAppGroupLinks(
 
   sql += ` ORDER BY timestamp DESC, _id DESC`;
 
-  const messageRows = db.$client.query(sql).all(...params) as {
+  const messageRowIter = db.$client.query(sql).iterate(...params) as Iterable<{
     textData: string | null;
-  }[];
+  }>;
 
   const uniqueLinks = new Set<string>();
   const linkRegex = /(?:https?:\/\/)?chat\.whatsapp\.com\/([a-zA-Z0-9_-]+)/gi;
@@ -1140,7 +1210,7 @@ export async function extractWhatsAppGroupLinks(
       : filterOpts.last
     : undefined;
 
-  for (const row of messageRows) {
+  for (const row of messageRowIter) {
     if (!row.textData) continue;
     let match: RegExpExecArray | null;
     while ((match = linkRegex.exec(row.textData)) !== null) {
@@ -1214,43 +1284,6 @@ export async function rankRoomGroups(
   const cutoffSeconds = nowSeconds - windowDays * 24 * 60 * 60;
   const groupJidRowIds = groups.map((group) => group.jidRowId);
   const placeholders = groupJidRowIds.map(() => "?").join(",");
-  const query = `
-    SELECT
-      gpu.group_jid_row_id as groupJidRowId,
-      gpu.add_timestamp as addTimestamp,
-      COALESCE(
-        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
-        CASE WHEN pj.server = 's.whatsapp.net' THEN pj.user END
-      ) as phone
-    FROM group_participant_user gpu
-    LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
-    LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
-    LEFT JOIN jid pj ON jm.jid_row_id = pj._id
-    WHERE gpu.group_jid_row_id IN (${placeholders})
-  `;
-
-  let rows: {
-    groupJidRowId: number;
-    addTimestamp: number | null;
-    phone: string | null;
-  }[] = [];
-
-  try {
-    rows = db.$client.query(query).all(...groupJidRowIds) as typeof rows;
-  } catch {
-    const fallbackQuery = `
-      SELECT
-        gpu.group_jid_row_id as groupJidRowId,
-        gpu.add_timestamp as addTimestamp,
-        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone
-      FROM group_participant_user gpu
-      LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
-      WHERE gpu.group_jid_row_id IN (${placeholders})
-    `;
-    rows = db.$client
-      .query(fallbackQuery)
-      .all(...groupJidRowIds) as typeof rows;
-  }
 
   const stats = new Map<
     number,
@@ -1271,23 +1304,72 @@ export async function rankRoomGroups(
     });
   }
 
-  for (const row of rows) {
-    const groupStats = stats.get(row.groupJidRowId);
-    if (!groupStats) continue;
+  const parallelRank = await tryParallelRank(
+    db,
+    groups,
+    cutoffSeconds,
+    nowSeconds,
+  );
+  if (!parallelRank) {
+    const query = `
+    SELECT
+      gpu.group_jid_row_id as groupJidRowId,
+      gpu.add_timestamp as addTimestamp,
+      COALESCE(
+        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
+        CASE WHEN pj.server = 's.whatsapp.net' THEN pj.user END
+      ) as phone
+    FROM group_participant_user gpu
+    LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+    LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
+    LEFT JOIN jid pj ON jm.jid_row_id = pj._id
+    WHERE gpu.group_jid_row_id IN (${placeholders})
+  `;
 
-    groupStats.totalMembers++;
-    const isNigerian =
-      row.phone !== null && normalizeNigerianPhoneNumber(row.phone) !== null;
-    if (isNigerian) groupStats.nigerianCount++;
+    let rows: {
+      groupJidRowId: number;
+      addTimestamp: number | null;
+      phone: string | null;
+    }[] = [];
 
-    if (row.addTimestamp !== null) {
-      const timestampSeconds =
-        row.addTimestamp > 1000000000000
-          ? row.addTimestamp / 1000
-          : row.addTimestamp;
-      if (timestampSeconds >= cutoffSeconds && timestampSeconds <= nowSeconds) {
-        groupStats.newMembers++;
-        if (isNigerian) groupStats.newNigerianCount++;
+    try {
+      rows = db.$client.query(query).all(...groupJidRowIds) as typeof rows;
+    } catch {
+      const fallbackQuery = `
+      SELECT
+        gpu.group_jid_row_id as groupJidRowId,
+        gpu.add_timestamp as addTimestamp,
+        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone
+      FROM group_participant_user gpu
+      LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+      WHERE gpu.group_jid_row_id IN (${placeholders})
+    `;
+      rows = db.$client
+        .query(fallbackQuery)
+        .all(...groupJidRowIds) as typeof rows;
+    }
+
+    for (const row of rows) {
+      const groupStats = stats.get(row.groupJidRowId);
+      if (!groupStats) continue;
+
+      groupStats.totalMembers++;
+      const isNigerian =
+        row.phone !== null && normalizeNigerianPhoneNumber(row.phone) !== null;
+      if (isNigerian) groupStats.nigerianCount++;
+
+      if (row.addTimestamp !== null) {
+        const timestampSeconds =
+          row.addTimestamp > 1000000000000
+            ? row.addTimestamp / 1000
+            : row.addTimestamp;
+        if (
+          timestampSeconds >= cutoffSeconds &&
+          timestampSeconds <= nowSeconds
+        ) {
+          groupStats.newMembers++;
+          if (isNigerian) groupStats.newNigerianCount++;
+        }
       }
     }
   }
@@ -1310,10 +1392,25 @@ export async function rankRoomGroups(
     }
   };
 
-  try {
-    const combinedRows = db.$client
-      .query(
-        `
+  if (parallelRank) {
+    for (const row of parallelRank) {
+      const groupStats = stats.get(row.groupJidRowId);
+      if (groupStats) {
+        groupStats.totalMembers = row.totalMembers ?? 0;
+        groupStats.nigerianCount = row.nigerianCount ?? 0;
+        groupStats.newMembers = row.newMembers ?? 0;
+        groupStats.newNigerianCount = row.newNigerianCount ?? 0;
+      }
+      messagesByGroup.set(row.groupJidRowId, row.messageCount ?? 0);
+      if (row.inviteCodes.length > 0) {
+        inviteLinksByGroup.set(row.groupJidRowId, new Set(row.inviteCodes));
+      }
+    }
+  } else {
+    try {
+      const combinedRows = db.$client
+        .query(
+          `
       SELECT
         c.jid_row_id as groupJidRowId,
         SUM(
@@ -1329,37 +1426,38 @@ export async function rankRoomGroups(
       WHERE c.jid_row_id IN (${placeholders})
       GROUP BY c.jid_row_id
     `,
-      )
-      .all(cutoffSeconds, nowSeconds, ...groupJidRowIds) as {
-      groupJidRowId: number;
-      messageCount: number;
-      inviteTexts: string | null;
-    }[];
-    for (const row of combinedRows) {
-      messagesByGroup.set(row.groupJidRowId, row.messageCount ?? 0);
-      collectInvites(row.groupJidRowId, row.inviteTexts);
-    }
-  } catch {
-    try {
-      const inviteMessages = db.$client
-        .query(
-          `
+        )
+        .all(cutoffSeconds, nowSeconds, ...groupJidRowIds) as {
+        groupJidRowId: number;
+        messageCount: number;
+        inviteTexts: string | null;
+      }[];
+      for (const row of combinedRows) {
+        messagesByGroup.set(row.groupJidRowId, row.messageCount ?? 0);
+        collectInvites(row.groupJidRowId, row.inviteTexts);
+      }
+    } catch {
+      try {
+        const inviteMessages = db.$client
+          .query(
+            `
         SELECT c.jid_row_id as groupJidRowId, m.text_data as textData
         FROM message m
         INNER JOIN chat c ON m.chat_row_id = c._id
         WHERE c.jid_row_id IN (${placeholders})
           AND m.text_data LIKE '%chat.whatsapp.com%'
       `,
-        )
-        .all(...groupJidRowIds) as {
-        groupJidRowId: number;
-        textData: string | null;
-      }[];
-      for (const message of inviteMessages) {
-        collectInvites(message.groupJidRowId, message.textData);
+          )
+          .all(...groupJidRowIds) as {
+          groupJidRowId: number;
+          textData: string | null;
+        }[];
+        for (const message of inviteMessages) {
+          collectInvites(message.groupJidRowId, message.textData);
+        }
+      } catch {
+        // Leave message & invite counts at zero for backups without chat message tables.
       }
-    } catch {
-      // Leave message & invite counts at zero for backups without chat message tables.
     }
   }
 
@@ -1567,19 +1665,39 @@ export function getExitedGroupJids(
   }
 
   // b) message_system action_type = 5 (when owner is absent from group_participant_user)
+  // Resolved in two steps: action_type=5 rows are rare, so collect their
+  // chat ids first and look those chats up by primary key. The previous
+  // single join planned from the group list instead and probed every
+  // message of every group in the backup.
   try {
-    const sysRows = db.$client
-      .query<{ jidRowId: number }, number[]>(
-        `SELECT DISTINCT c.jid_row_id as jidRowId 
-         FROM message_system ms 
-         JOIN message m ON ms.message_row_id = m._id 
-         JOIN chat c ON m.chat_row_id = c._id 
-         WHERE ms.action_type = 5 AND c.jid_row_id IN (${placeholders})`,
+    const sysChatRows = db.$client
+      .query<{ chatRowId: number }, []>(
+        `SELECT DISTINCT m.chat_row_id as chatRowId
+         FROM message_system ms
+         JOIN message m ON ms.message_row_id = m._id
+         WHERE ms.action_type = 5`,
       )
-      .all(...groupJidRowIds);
-    for (const r of sysRows) {
-      if (r.jidRowId && !activeJids.has(r.jidRowId)) {
-        exited.add(r.jidRowId);
+      .all();
+    if (sysChatRows.length > 0) {
+      const wantedJids = new Set(groupJidRowIds);
+      const chatRowIds = sysChatRows.map((r) => r.chatRowId);
+      for (let i = 0; i < chatRowIds.length; i += 500) {
+        const chunk = chatRowIds.slice(i, i + 500);
+        const chunkPlaceholders = chunk.map(() => "?").join(",");
+        const jidRows = db.$client
+          .query<{ jidRowId: number }, number[]>(
+            `SELECT DISTINCT jid_row_id as jidRowId FROM chat WHERE _id IN (${chunkPlaceholders})`,
+          )
+          .all(...chunk);
+        for (const r of jidRows) {
+          if (
+            r.jidRowId &&
+            wantedJids.has(r.jidRowId) &&
+            !activeJids.has(r.jidRowId)
+          ) {
+            exited.add(r.jidRowId);
+          }
+        }
       }
     }
   } catch {
@@ -1665,7 +1783,21 @@ export async function auditGroupDemographics(
   const sqliteDb = db.$client;
   const placeholders = groupJidRowIds.map(() => "?").join(",");
 
-  const query = `
+  const parallelDemographics = await tryParallelDemographics(
+    db,
+    groupJidRowIds,
+  );
+  if (parallelDemographics) {
+    for (const row of parallelDemographics) {
+      const stats = groupStatsMap.get(row.groupJidRowId);
+      if (!stats) continue;
+      stats.total = row.total ?? 0;
+      stats.nigerian = row.nigerian ?? 0;
+      stats.nonNigerian = row.nonNigerian ?? 0;
+      stats.unmapped = row.unmapped ?? 0;
+    }
+  } else {
+    const query = `
     SELECT 
       gpu.group_jid_row_id as groupJidRowId,
       COALESCE(
@@ -1679,16 +1811,16 @@ export async function auditGroupDemographics(
     WHERE gpu.group_jid_row_id IN (${placeholders})
   `;
 
-  let rows: {
-    groupJidRowId: number;
-    phone: string | null;
-  }[] = [];
+    let rows: {
+      groupJidRowId: number;
+      phone: string | null;
+    }[] = [];
 
-  try {
-    rows = sqliteDb.query(query).all(...groupJidRowIds) as typeof rows;
-  } catch {
-    // Fallback if jid_map is not available in legacy schema
-    const fallbackQuery = `
+    try {
+      rows = sqliteDb.query(query).all(...groupJidRowIds) as typeof rows;
+    } catch {
+      // Fallback if jid_map is not available in legacy schema
+      const fallbackQuery = `
       SELECT 
         gpu.group_jid_row_id as groupJidRowId,
         CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone
@@ -1696,36 +1828,38 @@ export async function auditGroupDemographics(
       LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
       WHERE gpu.group_jid_row_id IN (${placeholders})
     `;
-    try {
-      rows = sqliteDb
-        .query(fallbackQuery)
-        .all(...groupJidRowIds) as typeof rows;
-    } catch (err) {
-      console.error("Demographic audit query failed:", err);
-    }
-  }
-
-  for (const row of rows) {
-    const stats = groupStatsMap.get(row.groupJidRowId);
-    if (!stats) continue;
-
-    stats.total++;
-
-    const candidateNumber = row.phone;
-    if (candidateNumber) {
-      const isNigerian = normalizeNigerianPhoneNumber(candidateNumber) !== null;
-      if (isNigerian) {
-        stats.nigerian++;
-      } else {
-        const digits = candidateNumber.replace(/\D/g, "");
-        if (digits.length >= 7 && digits.length <= 15) {
-          stats.nonNigerian++;
-        } else {
-          stats.unmapped++;
-        }
+      try {
+        rows = sqliteDb
+          .query(fallbackQuery)
+          .all(...groupJidRowIds) as typeof rows;
+      } catch (err) {
+        console.error("Demographic audit query failed:", err);
       }
-    } else {
-      stats.unmapped++;
+    }
+
+    for (const row of rows) {
+      const stats = groupStatsMap.get(row.groupJidRowId);
+      if (!stats) continue;
+
+      stats.total++;
+
+      const candidateNumber = row.phone;
+      if (candidateNumber) {
+        const isNigerian =
+          normalizeNigerianPhoneNumber(candidateNumber) !== null;
+        if (isNigerian) {
+          stats.nigerian++;
+        } else {
+          const digits = candidateNumber.replace(/\D/g, "");
+          if (digits.length >= 7 && digits.length <= 15) {
+            stats.nonNigerian++;
+          } else {
+            stats.unmapped++;
+          }
+        }
+      } else {
+        stats.unmapped++;
+      }
     }
   }
 
@@ -1788,6 +1922,146 @@ export interface ExitableGroupAudit {
  * 5. Spam / link dump groups where standalone URLs dominate without conversation.
  * 6. Depleted / abandoned groups where all admins have left or member count is <= 2.
  */
+interface BatchStatsRow {
+  jidRowId: number;
+  total: number;
+  minTs: number | null;
+  maxTs: number | null;
+  systemCount: number;
+  textCount: number;
+  linkCount: number;
+  recentTotal: number;
+  recentSystem: number;
+}
+
+async function tryParallelGroupChunks<T>(
+  db: AppDatabase,
+  jids: number[],
+  minGroups: number,
+  requestForChunk: (chunk: number[]) => Record<string, unknown>,
+): Promise<T[] | null> {
+  const dbPath = workerDbPath(db);
+  if (!dbPath || jids.length < minGroups) return null;
+  const chunks = chunkRoundRobin(jids, Math.min(workerCpuCount(), jids.length));
+  const results = await runWorkerChunks(dbPath, chunks.map(requestForChunk));
+  if (!results) return null;
+  return results.flat() as T[];
+}
+
+// Worker results are validated before use: a malformed row must fall back
+// to the sequential query rather than silently zero out real counts.
+function rowsHaveNumericFields(rows: object[], fields: string[]): boolean {
+  return rows.every((row) =>
+    fields.every(
+      (field) => typeof (row as Record<string, unknown>)[field] === "number",
+    ),
+  );
+}
+
+async function tryParallelBatchStats(
+  db: AppDatabase,
+  jids: number[],
+  recentCutoff: number,
+): Promise<BatchStatsRow[] | null> {
+  const rows = await tryParallelGroupChunks<BatchStatsRow>(
+    db,
+    jids,
+    64,
+    (chunk) => ({
+      kind: "exitable-batch",
+      jids: chunk,
+      recentCutoff,
+    }),
+  );
+  if (
+    !rows ||
+    !rowsHaveNumericFields(rows, [
+      "jidRowId",
+      "total",
+      "systemCount",
+      "textCount",
+      "linkCount",
+      "recentTotal",
+      "recentSystem",
+    ])
+  ) {
+    return null;
+  }
+  return rows;
+}
+
+interface ParallelRankRow {
+  groupJidRowId: number;
+  totalMembers: number;
+  nigerianCount: number;
+  newMembers: number;
+  newNigerianCount: number;
+  messageCount: number;
+  inviteCodes: string[];
+}
+
+async function tryParallelRank(
+  db: AppDatabase,
+  groups: { jidRowId: number }[],
+  cutoffSeconds: number,
+  nowSeconds: number,
+): Promise<ParallelRankRow[] | null> {
+  const rows = await tryParallelGroupChunks<ParallelRankRow>(
+    db,
+    groups.map((g) => g.jidRowId),
+    32,
+    (chunk) => ({ kind: "rank-chunk", jids: chunk, cutoffSeconds, nowSeconds }),
+  );
+  if (
+    !rows ||
+    !rowsHaveNumericFields(rows, [
+      "groupJidRowId",
+      "totalMembers",
+      "nigerianCount",
+      "newMembers",
+      "newNigerianCount",
+      "messageCount",
+    ]) ||
+    !rows.every((row) => Array.isArray(row.inviteCodes))
+  ) {
+    return null;
+  }
+  return rows;
+}
+
+interface ParallelDemographicsRow {
+  groupJidRowId: number;
+  total: number;
+  nigerian: number;
+  nonNigerian: number;
+  unmapped: number;
+}
+
+async function tryParallelDemographics(
+  db: AppDatabase,
+  jids: number[],
+): Promise<ParallelDemographicsRow[] | null> {
+  const rows = await tryParallelGroupChunks<ParallelDemographicsRow>(
+    db,
+    jids,
+    32,
+    (chunk) => ({ kind: "demographics-chunk", jids: chunk }),
+  );
+  if (
+    !rows ||
+    !rowsHaveNumericFields(rows, [
+      "groupJidRowId",
+      "total",
+      "nigerian",
+      "nonNigerian",
+      "unmapped",
+    ])
+  ) {
+    return null;
+  }
+  return rows;
+}
+
 export async function auditExitableGroups(
   db: AppDatabase,
   allGroups: GroupSummary[],
@@ -1804,20 +2078,21 @@ export async function auditExitableGroups(
   const allGroupJids = allGroups.map((g) => g.jidRowId);
   const exitedJidSet = getExitedGroupJids(db, allGroupJids);
 
-  // Combine exited groups from allGroups
-  const leftJidMap = new Map<number, string>();
-  for (const jid of exitedJidSet) {
-    const meta = allGroups.find((g) => g.jidRowId === jid);
-    leftJidMap.set(jid, meta?.subject || `Group ${jid}`);
-  }
-
-  const exitable: ExitableGroupAudit[] = [];
-
-  // Group metadata lookup
+  // Group metadata lookup (built first so exited-group subjects resolve
+  // through the map instead of a linear scan per exited group)
   const groupMetaMap = new Map<number, GroupSummary>();
   for (const g of allGroups) {
     groupMetaMap.set(g.jidRowId, g);
   }
+
+  // Combine exited groups from allGroups
+  const leftJidMap = new Map<number, string>();
+  for (const jid of exitedJidSet) {
+    const meta = groupMetaMap.get(jid);
+    leftJidMap.set(jid, meta?.subject || `Group ${jid}`);
+  }
+
+  const exitable: ExitableGroupAudit[] = [];
 
   // Check messages for left groups to confirm undeleted chat history in batch
   const leftJids = Array.from(leftJidMap.keys());
@@ -1897,17 +2172,19 @@ export async function auditExitableGroups(
     }
   }
 
-  // 2. Query admin participants per group
+  // 2. Query admin participants per group (restricted to the groups being
+  // audited so the participant table is read through its group index)
   const groupAdminCountMap = new Map<number, number>();
   try {
+    const adminPlaceholders = allGroupJids.map(() => "?").join(",");
     const adminRows = db.$client
-      .query<{ groupJidRowId: number; adminCount: number }, []>(
-        `SELECT group_jid_row_id as groupJidRowId, count(_id) as adminCount 
-         FROM group_participant_user 
-         WHERE rank IN (1, 2) 
+      .query<{ groupJidRowId: number; adminCount: number }, number[]>(
+        `SELECT group_jid_row_id as groupJidRowId, count(_id) as adminCount
+         FROM group_participant_user
+         WHERE rank IN (1, 2)${adminPlaceholders ? ` AND group_jid_row_id IN (${adminPlaceholders})` : ""}
          GROUP BY group_jid_row_id`,
       )
-      .all();
+      .all(...allGroupJids);
     for (const r of adminRows) {
       groupAdminCountMap.set(r.groupJidRowId, r.adminCount);
     }
@@ -1928,47 +2205,25 @@ export async function auditExitableGroups(
   }
 
   const activeGroups = allGroups.filter((g) => !leftJidMap.has(g.jidRowId));
-  const activeJids = activeGroups.map((g) => g.jidRowId);
+  // Message stats are collected for every group, not just active ones, so
+  // community-root sibling checks below can reuse these aggregates instead
+  // of issuing one query per community.
+  const statsJids = allGroupJids;
   const recentCutoff = now - inactiveThresholdMs;
   const groupStatsMap = new Map<number, GroupMsgStats>();
 
-  if (activeJids.length > 0) {
-    try {
-      const activePlaceholders = activeJids.map(() => "?").join(",");
-      const batchStats = db.$client
-        .query<
-          {
-            jidRowId: number;
-            total: number;
-            minTs: number | null;
-            maxTs: number | null;
-            systemCount: number;
-            textCount: number;
-            linkCount: number;
-            recentTotal: number;
-            recentSystem: number;
-          },
-          number[]
-        >(
-          `SELECT 
-             c.jid_row_id as jidRowId,
-             count(m._id) as total,
-             min(m.timestamp) as minTs,
-             max(m.timestamp) as maxTs,
-             sum(CASE WHEN m.message_type = 7 OR ms.message_row_id IS NOT NULL THEN 1 ELSE 0 END) as systemCount,
-             sum(CASE WHEN m.text_data IS NOT NULL AND length(trim(m.text_data)) > 0 THEN 1 ELSE 0 END) as textCount,
-             sum(CASE WHEN m.text_data LIKE '%http://%' OR m.text_data LIKE '%https://%' THEN 1 ELSE 0 END) as linkCount,
-             sum(CASE WHEN m.timestamp >= ? THEN 1 ELSE 0 END) as recentTotal,
-             sum(CASE WHEN m.timestamp >= ? AND (m.message_type = 7 OR ms.message_row_id IS NOT NULL) THEN 1 ELSE 0 END) as recentSystem
-           FROM chat c
-           JOIN message m ON m.chat_row_id = c._id 
-           LEFT JOIN message_system ms ON m._id = ms.message_row_id
-           WHERE c.jid_row_id IN (${activePlaceholders})
-           GROUP BY c.jid_row_id`,
-        )
-        .all(recentCutoff, recentCutoff, ...activeJids);
-
-      for (const row of batchStats) {
+  if (statsJids.length > 0) {
+    // The batch aggregate scans every message of every audited group; on
+    // file-backed backups it runs across worker threads (one group chunk
+    // per worker) with the sequential query below as the fallback for
+    // in-memory/mock databases and any worker failure.
+    const parallelStats = await tryParallelBatchStats(
+      db,
+      statsJids,
+      recentCutoff,
+    );
+    if (parallelStats) {
+      for (const row of parallelStats) {
         groupStatsMap.set(row.jidRowId, {
           total: row.total ?? 0,
           minTs: row.maxTs ? row.minTs : null,
@@ -1980,52 +2235,101 @@ export async function auditExitableGroups(
           recentSystem: row.recentSystem ?? 0,
         });
       }
-    } catch {
-      // Fallback query without message_system if schema differs
+    } else {
       try {
-        const activePlaceholders = activeJids.map(() => "?").join(",");
-        const fallbackStats = db.$client
+        const activePlaceholders = statsJids.map(() => "?").join(",");
+        const batchStats = db.$client
           .query<
             {
               jidRowId: number;
               total: number;
               minTs: number | null;
               maxTs: number | null;
+              systemCount: number;
               textCount: number;
               linkCount: number;
               recentTotal: number;
+              recentSystem: number;
             },
             number[]
           >(
             `SELECT 
+             c.jid_row_id as jidRowId,
+             count(m._id) as total,
+             min(m.timestamp) as minTs,
+             max(m.timestamp) as maxTs,
+             sum(CASE WHEN m.message_type = 7 OR ms.message_row_id IS NOT NULL THEN 1 ELSE 0 END) as systemCount,
+             sum(CASE WHEN m.text_data GLOB '*[^ ]*' THEN 1 ELSE 0 END) as textCount,
+             sum(CASE WHEN m.text_data LIKE '%http://%' OR m.text_data LIKE '%https://%' THEN 1 ELSE 0 END) as linkCount,
+             sum(CASE WHEN m.timestamp >= ? THEN 1 ELSE 0 END) as recentTotal,
+             sum(CASE WHEN m.timestamp >= ? AND (m.message_type = 7 OR ms.message_row_id IS NOT NULL) THEN 1 ELSE 0 END) as recentSystem
+           FROM chat c
+           JOIN message m ON m.chat_row_id = c._id 
+           LEFT JOIN message_system ms ON m._id = ms.message_row_id
+           WHERE c.jid_row_id IN (${activePlaceholders})
+           GROUP BY c.jid_row_id`,
+          )
+          .all(recentCutoff, recentCutoff, ...statsJids);
+
+        for (const row of batchStats) {
+          groupStatsMap.set(row.jidRowId, {
+            total: row.total ?? 0,
+            minTs: row.maxTs ? row.minTs : null,
+            maxTs: row.maxTs,
+            systemCount: row.systemCount ?? 0,
+            textCount: row.textCount ?? 0,
+            linkCount: row.linkCount ?? 0,
+            recentTotal: row.recentTotal ?? 0,
+            recentSystem: row.recentSystem ?? 0,
+          });
+        }
+      } catch {
+        // Fallback query without message_system if schema differs
+        try {
+          const activePlaceholders = statsJids.map(() => "?").join(",");
+          const fallbackStats = db.$client
+            .query<
+              {
+                jidRowId: number;
+                total: number;
+                minTs: number | null;
+                maxTs: number | null;
+                textCount: number;
+                linkCount: number;
+                recentTotal: number;
+              },
+              number[]
+            >(
+              `SELECT 
                c.jid_row_id as jidRowId,
                count(m._id) as total,
                min(m.timestamp) as minTs,
                max(m.timestamp) as maxTs,
-               sum(CASE WHEN m.text_data IS NOT NULL AND length(trim(m.text_data)) > 0 THEN 1 ELSE 0 END) as textCount,
+               sum(CASE WHEN m.text_data GLOB '*[^ ]*' THEN 1 ELSE 0 END) as textCount,
                sum(CASE WHEN m.text_data LIKE '%http://%' OR m.text_data LIKE '%https://%' THEN 1 ELSE 0 END) as linkCount,
                sum(CASE WHEN m.timestamp >= ? THEN 1 ELSE 0 END) as recentTotal
              FROM chat c
              JOIN message m ON m.chat_row_id = c._id 
              WHERE c.jid_row_id IN (${activePlaceholders})
              GROUP BY c.jid_row_id`,
-          )
-          .all(recentCutoff, ...activeJids);
+            )
+            .all(recentCutoff, ...statsJids);
 
-        for (const row of fallbackStats) {
-          groupStatsMap.set(row.jidRowId, {
-            total: row.total ?? 0,
-            minTs: row.maxTs ? row.minTs : null,
-            maxTs: row.maxTs,
-            systemCount: 0,
-            textCount: row.textCount ?? 0,
-            linkCount: row.linkCount ?? 0,
-            recentTotal: row.recentTotal ?? 0,
-            recentSystem: 0,
-          });
+          for (const row of fallbackStats) {
+            groupStatsMap.set(row.jidRowId, {
+              total: row.total ?? 0,
+              minTs: row.maxTs ? row.minTs : null,
+              maxTs: row.maxTs,
+              systemCount: 0,
+              textCount: row.textCount ?? 0,
+              linkCount: row.linkCount ?? 0,
+              recentTotal: row.recentTotal ?? 0,
+              recentSystem: 0,
+            });
+          }
+        } catch {
+          // Leave map empty, will default to 0 stats
         }
-      } catch {
-        // Leave map empty, will default to 0 stats
       }
     }
   }
@@ -2089,21 +2393,12 @@ export async function auditExitableGroups(
         (s) => s.communityName === g.communityName && s.jidRowId !== g.jidRowId,
       );
       if (communitySiblings.length > 0) {
-        const siblingJids = communitySiblings.map((s) => s.jidRowId);
-        const placeholders = siblingJids.map(() => "?").join(",");
+        // Recent sibling activity reuses the batch message aggregates
+        // collected above instead of one query per community root.
         let recentSiblingCount = 0;
-        try {
-          const r = db.$client
-            .query<{ count: number }, [number, ...number[]]>(
-              `SELECT count(m._id) as count 
-               FROM message m 
-               JOIN chat c ON m.chat_row_id = c._id 
-               WHERE m.timestamp >= ? AND c.jid_row_id IN (${placeholders})`,
-            )
-            .get(recentCutoff, ...siblingJids);
-          recentSiblingCount = r?.count ?? 0;
-        } catch {
-          // Fallback
+        for (const sibling of communitySiblings) {
+          recentSiblingCount +=
+            groupStatsMap.get(sibling.jidRowId)?.recentTotal ?? 0;
         }
         if (recentSiblingCount === 0) {
           isInactiveDead = true;

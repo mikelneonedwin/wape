@@ -16,6 +16,7 @@ import {
   getWapeDb,
   getWapeDir,
   getWapeListsDir,
+  invalidateRoomsCache,
   normalizeListName,
   sanitizeParticipantCount,
   saveAppConfig,
@@ -1260,6 +1261,9 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
       if (result.changes > 0) received.notedComparisonContacts++;
     }
   })();
+  // Rooms were merged with raw SQL above; drop the cached room rows so any
+  // later getRooms() in this process sees the merged state.
+  invalidateRoomsCache();
 
   const localConfig = getConfigSnapshot();
   const mergedConfig = mergeAppConfigSnapshots(localConfig, snapshot.config);

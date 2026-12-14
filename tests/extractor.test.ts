@@ -41,6 +41,7 @@ import {
   getComparisonsFile,
   getNotedComparison,
   getWapeDir,
+  moveContactsBetweenLists,
   saveNotedComparison,
   type Room,
 } from "../src/services/wape-store";
@@ -135,6 +136,36 @@ describe("File Manager Contact Operations", () => {
 
     const updated = readContactsFromFile(testFileA);
     expect(updated.size).toBe(5);
+  });
+
+  it("moves all contacts from one list to another, emptying the source", () => {
+    writeContactsToFile(
+      testFileA,
+      new Set(["+2348011111111", "+2348022222222", "+2348033333333"]),
+    );
+    writeContactsToFile(
+      testFileB,
+      new Set(["+2348033333333", "+2348044444444"]),
+    );
+
+    const result = moveContactsBetweenLists(testFileA, testFileB);
+    expect(result.success).toBe(true);
+    expect(result.movedCount).toBe(3);
+    expect(result.targetTotalCount).toBe(4);
+    expect(readContactsFromFile(testFileA).size).toBe(0);
+    expect(readContactsFromFile(testFileB).size).toBe(4);
+
+    const again = moveContactsBetweenLists(testFileA, testFileB);
+    expect(again.success).toBe(true);
+    expect(again.movedCount).toBe(0);
+    expect(again.targetTotalCount).toBe(4);
+
+    expect(
+      moveContactsBetweenLists("no-such-list-xyz", testFileB).success,
+    ).toBe(false);
+    expect(moveContactsBetweenLists(testFileB, testFileB).success).toBe(false);
+
+    cleanup();
   });
 
   it("calculates common contacts and inventory stats correctly", () => {
