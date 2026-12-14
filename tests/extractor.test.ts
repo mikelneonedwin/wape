@@ -1714,6 +1714,272 @@ describe("Group and Community Extractor", () => {
     unlinkSync(testDbPath);
   });
 
+  it("identifies the backup owner from a lid_me self row resolved through jid_map", async () => {
+    const { getDatabase } = await import("../src/db");
+    const { detectWhatsAppOwnerIdentity, detectWhatsAppOwnerPhone } =
+      await import("../src/services/extractor");
+    const { Database } = await import("bun:sqlite");
+
+    const testDbPath = join(tmpdir(), `owner_lid_me_${Date.now()}.db`);
+    const rawDb = new Database(testDbPath, { create: true });
+    rawDb.exec(`
+      CREATE TABLE jid (
+        _id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user TEXT NOT NULL,
+        server TEXT NOT NULL,
+        agent INTEGER,
+        device INTEGER,
+        type INTEGER,
+        raw_string TEXT
+      );
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      INSERT INTO jid (_id, user, server, type) VALUES (1, '2348000000000', 'status_me', 0);
+      INSERT INTO jid (_id, user, server, type) VALUES (2, '123456789012345', 'lid_me', 11);
+      INSERT INTO jid (_id, user, server, type) VALUES (3, '2348055555555', 's.whatsapp.net', 0);
+      INSERT INTO jid_map (lid_row_id, jid_row_id) VALUES (2, 3);
+    `);
+    rawDb.close();
+
+    const db = getDatabase(testDbPath);
+    const identity = await detectWhatsAppOwnerIdentity(db);
+    expect(identity.lid).toBe("123456789012345");
+    expect(identity.phone).toBe("+2348055555555");
+    expect(await detectWhatsAppOwnerPhone(db)).toBe("+2348055555555");
+
+    unlinkSync(testDbPath);
+  });
+
+  it("pairs a type 11 phone owner with its LID through the reverse jid_map", async () => {
+    const { getDatabase } = await import("../src/db");
+    const { detectWhatsAppOwnerIdentity } =
+      await import("../src/services/extractor");
+    const { Database } = await import("bun:sqlite");
+
+    const testDbPath = join(tmpdir(), `owner_reverse_lid_${Date.now()}.db`);
+    const rawDb = new Database(testDbPath, { create: true });
+    rawDb.exec(`
+      CREATE TABLE jid (
+        _id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user TEXT NOT NULL,
+        server TEXT NOT NULL,
+        agent INTEGER,
+        device INTEGER,
+        type INTEGER,
+        raw_string TEXT
+      );
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      INSERT INTO jid (_id, user, server, type) VALUES (1, '198765432109876', 'lid', 0);
+      INSERT INTO jid (_id, user, server, type) VALUES (2, '2348066666666', 's.whatsapp.net', 11);
+      INSERT INTO jid_map (lid_row_id, jid_row_id) VALUES (1, 2);
+    `);
+    rawDb.close();
+
+    const db = getDatabase(testDbPath);
+    const identity = await detectWhatsAppOwnerIdentity(db);
+    expect(identity.phone).toBe("+2348066666666");
+    expect(identity.lid).toBe("198765432109876");
+
+    unlinkSync(testDbPath);
+  });
+
+  it("treats a props my_jid on the lid namespace as a LID, not a phone number", async () => {
+    const { getDatabase } = await import("../src/db");
+    const { detectWhatsAppOwnerIdentity } =
+      await import("../src/services/extractor");
+    const { Database } = await import("bun:sqlite");
+
+    const testDbPath = join(tmpdir(), `owner_props_lid_${Date.now()}.db`);
+    const rawDb = new Database(testDbPath, { create: true });
+    rawDb.exec(`
+      CREATE TABLE jid (
+        _id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user TEXT NOT NULL,
+        server TEXT NOT NULL,
+        agent INTEGER,
+        device INTEGER,
+        type INTEGER,
+        raw_string TEXT
+      );
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE props (key TEXT PRIMARY KEY, value TEXT);
+      INSERT INTO jid (_id, user, server, type) VALUES (1, '999888777666555', 'lid', 0);
+      INSERT INTO jid (_id, user, server, type) VALUES (2, '2348077777777', 's.whatsapp.net', 0);
+      INSERT INTO jid_map (lid_row_id, jid_row_id) VALUES (1, 2);
+      INSERT INTO props (key, value) VALUES ('my_jid', '999888777666555@lid');
+    `);
+    rawDb.close();
+
+    const db = getDatabase(testDbPath);
+    const identity = await detectWhatsAppOwnerIdentity(db);
+    expect(identity.lid).toBe("999888777666555");
+    expect(identity.phone).toBe("+2348077777777");
+
+    unlinkSync(testDbPath);
+  });
+
+  it("reuses a one-off label for the same owner matched by phone or by LID", async () => {
+    const { recordScanProvenance, findKnownOneoffLabel } =
+      await import("../src/services/wape-store");
+
+    const ownerPhone = "+2348090001111";
+    const ownerLid = "112233445566778";
+
+    // The owner's own primary collection never counts as a known one-off.
+    recordScanProvenance({
+      type: "primary",
+      label: "Primary Backup",
+      ownerPhone,
+      groups: [
+        {
+          jid: "120363900000@g.us",
+          subject: "Primary Fingerprint Group",
+          communityName: null,
+          phones: ["+2348090007777"],
+        },
+      ],
+    });
+    expect(findKnownOneoffLabel({ ownerPhone })).toBeNull();
+
+    recordScanProvenance({
+      type: "oneoff",
+      label: "Peter Fingerprint Test",
+      ownerPhone,
+      ownerLid,
+      groups: [
+        {
+          jid: "120363900001@g.us",
+          subject: "Peter Fingerprint Group",
+          communityName: null,
+          phones: ["+2348090007777"],
+        },
+      ],
+    });
+
+    expect(findKnownOneoffLabel({ ownerPhone })).toBe("Peter Fingerprint Test");
+    expect(findKnownOneoffLabel({ ownerLid })).toBe("Peter Fingerprint Test");
+    // A later backup after a phone number change still matches on the LID.
+    expect(
+      findKnownOneoffLabel({
+        ownerPhone: "+2348090002222",
+        ownerLid,
+      }),
+    ).toBe("Peter Fingerprint Test");
+    expect(findKnownOneoffLabel({ ownerPhone: "+2348090009999" })).toBeNull();
+    expect(findKnownOneoffLabel({})).toBeNull();
+
+    // A generic unlabeled scan recorded afterwards must not hide the label.
+    recordScanProvenance({
+      type: "oneoff",
+      label: "One-off Backup",
+      ownerPhone,
+      ownerLid,
+      groups: [
+        {
+          jid: "120363900002@g.us",
+          subject: "Peter Generic Group",
+          communityName: null,
+          phones: ["+2348090007777"],
+        },
+      ],
+    });
+    expect(findKnownOneoffLabel({ ownerPhone })).toBe("Peter Fingerprint Test");
+
+    // A backup carrying Peter's old number with an unknown LID must not
+    // resolve to Peter: numbers get recycled, LIDs stay with the account.
+    expect(
+      findKnownOneoffLabel({
+        ownerPhone,
+        ownerLid: "999000111222333",
+      }),
+    ).toBeNull();
+
+    // When phone and LID point at different people, the LID wins.
+    recordScanProvenance({
+      type: "oneoff",
+      label: "Other Fingerprint Test",
+      ownerPhone: "+2348090005555",
+      ownerLid: "667788990011223",
+      groups: [
+        {
+          jid: "120363900004@g.us",
+          subject: "Other Fingerprint Group",
+          communityName: null,
+          phones: ["+2348090007777"],
+        },
+      ],
+    });
+    expect(
+      findKnownOneoffLabel({
+        ownerPhone,
+        ownerLid: "667788990011223",
+      }),
+    ).toBe("Other Fingerprint Test");
+  });
+
+  it("backfills the owner LID onto a legacy one-off source recorded by phone only", async () => {
+    const { recordScanProvenance, findKnownOneoffLabel } =
+      await import("../src/services/wape-store");
+
+    const ownerPhone = "+2348090003333";
+    const ownerLid = "223344556677889";
+
+    // Recorded in national format, as older scans stored it verbatim. The
+    // international form detected in a later backup must still match.
+    recordScanProvenance({
+      type: "oneoff",
+      label: "Legacy Peter Fingerprint",
+      ownerPhone: "08090003333",
+      groups: [
+        {
+          jid: "120363900003@g.us",
+          subject: "Legacy Peter Group",
+          communityName: null,
+          phones: ["+2348090007777"],
+        },
+      ],
+    });
+    expect(findKnownOneoffLabel({ ownerPhone })).toBe(
+      "Legacy Peter Fingerprint",
+    );
+    expect(findKnownOneoffLabel({ ownerLid })).toBeNull();
+
+    // The next scan of the same source carries the LID the old row lacked.
+    recordScanProvenance({
+      type: "oneoff",
+      label: "Legacy Peter Fingerprint",
+      ownerPhone,
+      ownerLid,
+      groups: [
+        {
+          jid: "120363900003@g.us",
+          subject: "Legacy Peter Group",
+          communityName: null,
+          phones: ["+2348090007777"],
+        },
+      ],
+    });
+    expect(findKnownOneoffLabel({ ownerLid })).toBe("Legacy Peter Fingerprint");
+  });
+
+  it("stores the owner LID for batch room scans so later backups resolve by LID", async () => {
+    const { syncRoomsBatchToStore, findKnownOneoffLabel } =
+      await import("../src/services/wape-store");
+
+    syncRoomsBatchToStore({
+      scanType: "oneoff",
+      sourceLabel: "Batch Peter Fingerprint",
+      ownerPhone: null,
+      ownerLid: "334455667788990",
+      rooms: [],
+      provenanceGroups: [],
+    });
+
+    expect(findKnownOneoffLabel({ ownerLid: "334455667788990" })).toBe(
+      "Batch Peter Fingerprint",
+    );
+    expect(findKnownOneoffLabel({ ownerPhone: "+2348090004444" })).toBeNull();
+  });
+
   it("records and retrieves contact group provenance across multiple backups and one-offs", async () => {
     const {
       recordScanProvenance,

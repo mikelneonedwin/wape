@@ -10,7 +10,7 @@ import { copyToClipboard } from "../services/clipboard";
 import {
   auditExitableGroups,
   auditGroupDemographics,
-  detectWhatsAppOwnerPhone,
+  detectWhatsAppOwnerIdentity,
   extractNigerianNumbersWithGroupMapping,
   extractWhatsAppGroupLinks,
   extractWhatsAppGroupLinksWithSources,
@@ -77,6 +77,7 @@ import {
   clearListContacts,
   clearRoomGroups,
   deleteRoom,
+  findKnownOneoffLabel,
   getAllKnownLists,
   getAppConfig,
   getContactProvenance,
@@ -155,6 +156,89 @@ async function loadDb(backupPath?: string, backupKey?: string) {
     backupKey,
   });
   return getDatabase(dbPath);
+}
+
+function findKnownLabelForIdentity(identity: {
+  phone: string | null;
+  lid: string | null;
+}): string | null {
+  if (!identity.phone && !identity.lid) return null;
+  return findKnownOneoffLabel({
+    ownerPhone: identity.phone,
+    ownerLid: identity.lid,
+  });
+}
+
+/**
+ * Resolves the provenance label for a one-off backup from the owner identity
+ * recorded inside the decrypted backup (owner phone and LID). The decryption
+ * key is never part of the fingerprint, since it rotates with every backup.
+ * An explicit label always wins. Otherwise, when an earlier scan recorded
+ * this same owner, its label is reused so a later backup from the same
+ * person is recognized without being asked again. Only a first-time owner
+ * with no explicit label is prompted for, and only in an interactive
+ * terminal. The returned identity is what gets stored on the source, which
+ * is what makes the recognition possible next time.
+ */
+async function resolveOneoffBackupLabel(options: {
+  db: ReturnType<typeof getDatabase>;
+  explicitLabel?: string;
+  promptIfUnknown?: boolean;
+  log?: (message: string) => void;
+}): Promise<{
+  label: string;
+  ownerPhone: string | null;
+  ownerLid: string | null;
+}> {
+  const identity = await detectWhatsAppOwnerIdentity(options.db);
+  const explicitLabel = options.explicitLabel?.trim();
+  if (explicitLabel) {
+    return {
+      label: explicitLabel,
+      ownerPhone: identity.phone,
+      ownerLid: identity.lid,
+    };
+  }
+
+  const knownLabel = findKnownLabelForIdentity(identity);
+  if (knownLabel) {
+    const ownerText = identity.phone
+      ? formatPhoneNumber(identity.phone)
+      : `LID ${identity.lid}`;
+    options.log?.(
+      pc.dim(
+        `Identified this one-off backup as "${knownLabel}" (owner ${ownerText}) from a previous scan. Reusing that label.`,
+      ),
+    );
+    return {
+      label: knownLabel,
+      ownerPhone: identity.phone,
+      ownerLid: identity.lid,
+    };
+  }
+
+  if (options.promptIfUnknown && process.stdout.isTTY) {
+    const ownerPromptText = identity.phone
+      ? ` (detected owner: ${formatPhoneNumber(identity.phone)})`
+      : identity.lid
+        ? ` (detected owner LID: ${identity.lid})`
+        : "";
+    const entered = await input({
+      message: `Enter a label for this one-off backup${ownerPromptText}:`,
+      validate: (val) => (val.trim() ? true : "Backup label cannot be empty."),
+    });
+    return {
+      label: entered.trim(),
+      ownerPhone: identity.phone,
+      ownerLid: identity.lid,
+    };
+  }
+
+  return {
+    label: "One-off Backup",
+    ownerPhone: identity.phone,
+    ownerLid: identity.lid,
+  };
 }
 
 interface ChatExportCommandOptions extends ExportFilterOptions {
@@ -491,6 +575,7 @@ async function executeGroupExport(
     scanType?: "primary" | "oneoff";
     sourceLabel?: string;
     ownerPhone?: string | null;
+    ownerLid?: string | null;
     allGroups?: GroupSummary[];
     stdout?: boolean;
   },
@@ -650,6 +735,7 @@ async function executeGroupExport(
         options?.sourceLabel ??
         (options?.scanType === "oneoff" ? "One-off Backup" : "Primary Backup"),
       ownerPhone: options?.ownerPhone ?? null,
+      ownerLid: options?.ownerLid ?? null,
       groups: provenanceGroups,
     });
   } catch (_err) {
@@ -685,6 +771,7 @@ async function scanMultipleRooms(
     scanType?: "primary" | "oneoff";
     sourceLabel?: string;
     ownerPhone?: string | null;
+    ownerLid?: string | null;
   },
 ) {
   if (rooms.length === 0) return;
@@ -742,6 +829,7 @@ async function scanMultipleRooms(
       opts?.sourceLabel ??
       (opts?.scanType === "oneoff" ? "One-off Backup" : "Primary Backup"),
     ownerPhone: opts?.ownerPhone ?? null,
+    ownerLid: opts?.ownerLid ?? null,
     rooms: roomItems,
     provenanceGroups,
   });
@@ -819,6 +907,7 @@ async function scanSingleRoom(
     scanType?: "primary" | "oneoff";
     sourceLabel?: string;
     ownerPhone?: string | null;
+    ownerLid?: string | null;
     stdout?: boolean;
   },
 ) {
@@ -861,6 +950,7 @@ async function scanSingleRoom(
       opts?.sourceLabel ??
       (opts?.scanType === "oneoff" ? "One-off Backup" : "Primary Backup"),
     ownerPhone: opts?.ownerPhone ?? null,
+    ownerLid: opts?.ownerLid ?? null,
     allGroups: groups,
     stdout: opts?.stdout,
   });
@@ -930,12 +1020,20 @@ program
         }
 
         const isOneoff = Boolean(options?.key || options?.label);
-        const detectedOwner = isOneoff
-          ? await detectWhatsAppOwnerPhone(db)
-          : null;
-        const backupLabel =
-          options?.label?.trim() ??
-          (isOneoff ? "One-off Backup" : "Primary Backup");
+        let detectedOwner: string | null = null;
+        let detectedOwnerLid: string | null = null;
+        let backupLabel = "Primary Backup";
+        if (isOneoff) {
+          const resolved = await resolveOneoffBackupLabel({
+            db,
+            explicitLabel: options?.label,
+            promptIfUnknown: !options?.stdout,
+            log: (message) => out(message),
+          });
+          backupLabel = resolved.label;
+          detectedOwner = resolved.ownerPhone;
+          detectedOwnerLid = resolved.ownerLid;
+        }
         const scanType = isOneoff ? "oneoff" : "primary";
         const targetListArg = options?.to ?? options?.targetList;
 
@@ -992,6 +1090,7 @@ program
             scanType,
             sourceLabel: backupLabel,
             ownerPhone: detectedOwner,
+            ownerLid: detectedOwnerLid,
             stdout: options?.stdout,
           });
         } else {
@@ -1040,6 +1139,7 @@ program
             scanType,
             sourceLabel: backupLabel,
             ownerPhone: detectedOwner,
+            ownerLid: detectedOwnerLid,
             allGroups: groups,
             stdout: options?.stdout,
           });
@@ -1121,18 +1221,15 @@ oneoffCmd
           return;
         }
 
-        const detectedOwner = await detectWhatsAppOwnerPhone(db);
-        let backupLabel = options?.label?.trim();
-        if (!backupLabel) {
-          const ownerPromptText = detectedOwner
-            ? ` (detected owner: ${formatPhoneNumber(detectedOwner)})`
-            : "";
-          backupLabel = await input({
-            message: `Enter a label for this one-off backup${ownerPromptText}:`,
-            validate: (val) =>
-              val.trim() ? true : "Backup label cannot be empty.",
-          });
-        }
+        const resolved = await resolveOneoffBackupLabel({
+          db,
+          explicitLabel: options?.label,
+          promptIfUnknown: !options?.stdout,
+          log: (message) => out(message),
+        });
+        const backupLabel = resolved.label;
+        const detectedOwner = resolved.ownerPhone;
+        const detectedOwnerLid = resolved.ownerLid;
 
         let forcedList: string | undefined;
         if (options?.targetList) {
@@ -1165,6 +1262,7 @@ oneoffCmd
             scanType: "oneoff",
             sourceLabel: backupLabel.trim(),
             ownerPhone: detectedOwner,
+            ownerLid: detectedOwnerLid,
             stdout: options?.stdout,
           });
         } else {
@@ -1190,6 +1288,7 @@ oneoffCmd
             scanType: "oneoff",
             sourceLabel: backupLabel.trim(),
             ownerPhone: detectedOwner,
+            ownerLid: detectedOwnerLid,
             allGroups: groups,
             stdout: options?.stdout,
           });
@@ -1318,18 +1417,15 @@ oneoffCmd
           return;
         }
 
-        const detectedOwner = await detectWhatsAppOwnerPhone(db);
-        let backupLabel = options?.label?.trim();
-        if (!backupLabel) {
-          const ownerPromptText = detectedOwner
-            ? ` (detected owner: ${formatPhoneNumber(detectedOwner)})`
-            : "";
-          backupLabel = await input({
-            message: `Enter a label for this one-off backup${ownerPromptText}:`,
-            validate: (val) =>
-              val.trim() ? true : "Backup label cannot be empty.",
-          });
-        }
+        const resolved = await resolveOneoffBackupLabel({
+          db,
+          explicitLabel: options?.label,
+          promptIfUnknown: true,
+          log: (message) => console.log(message),
+        });
+        const backupLabel = resolved.label;
+        const detectedOwner = resolved.ownerPhone;
+        const detectedOwnerLid = resolved.ownerLid;
 
         let forcedList: string | undefined;
         if (options?.targetList) {
@@ -1362,6 +1458,7 @@ oneoffCmd
           scanType: "oneoff",
           sourceLabel: backupLabel.trim(),
           ownerPhone: detectedOwner,
+          ownerLid: detectedOwnerLid,
           allGroups: groups,
         });
 
@@ -2692,6 +2789,7 @@ async function executeBundle(
   options?: {
     backup?: string;
     key?: string;
+    label?: string;
   },
 ) {
   const dbPath = await ensureDecryptedDatabase({
@@ -2709,10 +2807,36 @@ async function executeBundle(
   // 1. General room scan (scan all configured rooms in batch to update their lists)
   const allRooms = getRooms();
   if (allRooms.length > 0) {
+    // An ad-hoc backup records its room scan under its owner's one-off label
+    // (reused from an earlier scan of the same account when known) instead of
+    // silently landing in the primary source. Resolving inside this block
+    // keeps a bundle with no rooms from prompting for a label that would
+    // never be stored.
+    const isOneoff = Boolean(options?.key || options?.label);
+    const oneoffIdentity = isOneoff
+      ? await resolveOneoffBackupLabel({
+          db,
+          explicitLabel: options?.label,
+          promptIfUnknown: true,
+          log: (message) => console.log(message),
+        })
+      : null;
     console.log(
       pc.cyan(`\n🏠 Scanning all ${allRooms.length} configured room(s)...\n`),
     );
-    await scanMultipleRooms(db, groups, allRooms);
+    await scanMultipleRooms(
+      db,
+      groups,
+      allRooms,
+      oneoffIdentity
+        ? {
+            scanType: "oneoff",
+            sourceLabel: oneoffIdentity.label,
+            ownerPhone: oneoffIdentity.ownerPhone,
+            ownerLid: oneoffIdentity.ownerLid,
+          }
+        : undefined,
+    );
   }
 
   // 2. Calculate comparison diff (reads freshly updated room list files)
@@ -3975,10 +4099,15 @@ async function handleGroupLookup(
       );
 
       if (checkedBackupKind === "adhoc") {
-        const detectedOwner = await detectWhatsAppOwnerPhone(db);
+        const identity = await detectWhatsAppOwnerIdentity(db);
         checkedBackupLabel =
           options?.label?.trim() ||
-          (detectedOwner ? formatPhoneNumber(detectedOwner) : undefined);
+          findKnownLabelForIdentity(identity) ||
+          (identity.phone
+            ? formatPhoneNumber(identity.phone)
+            : identity.lid
+              ? `LID ${identity.lid}`
+              : undefined);
       }
     } catch (error) {
       if (options?.backup || options?.key) throw error;
