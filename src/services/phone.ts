@@ -9,6 +9,35 @@
 export function normalizeNigerianPhoneNumber(raw: string): string | null {
   if (!raw) return null;
 
+  // Fast path for clean digit-only input (the overwhelmingly common case from
+  // WhatsApp jid tables): identical results to the general logic below, but
+  // without allocating a stripped copy or running several regexes per row.
+  const len = raw.length;
+  if (len === 10 || len === 11 || len === 13) {
+    let allDigits = true;
+    for (let i = 0; i < len; i++) {
+      const c = raw.charCodeAt(i);
+      if (c < 48 || c > 57) {
+        allDigits = false;
+        break;
+      }
+    }
+    if (allDigits) {
+      if (len === 13) {
+        if (!raw.startsWith("234")) return null;
+        const c = raw.charCodeAt(3);
+        return c >= 55 && c <= 57 ? `+234${raw.slice(3)}` : null;
+      }
+      if (len === 11) {
+        if (raw.charCodeAt(0) !== 48) return null;
+        const c = raw.charCodeAt(1);
+        return c >= 55 && c <= 57 ? `+234${raw.slice(1)}` : null;
+      }
+      const c = raw.charCodeAt(0);
+      return c >= 55 && c <= 57 ? `+234${raw}` : null;
+    }
+  }
+
   // Strip all non-digit characters
   const digits = raw.replace(/\D/g, "");
 

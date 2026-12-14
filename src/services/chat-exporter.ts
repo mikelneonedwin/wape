@@ -529,6 +529,9 @@ export async function exportChatMessages(
 
   sqlQuery += ` ORDER BY m.timestamp ASC, m._id ASC`;
 
+  // Rows stream through an iterator so very large chats are formatted
+  // incrementally instead of materializing every row object first. The
+  // output is byte-identical to mapping rows through formatExportedChat.
   const rawRows = db.$client
     .query<
       {
@@ -545,7 +548,7 @@ export async function exportChatMessages(
       },
       (number | string)[]
     >(sqlQuery)
-    .all(...params);
+    .iterate(...params);
 
   // Default contact identifier for 1:1 chat if sender is not in a group
   const defaultPeerIdentifier =
@@ -554,7 +557,8 @@ export async function exportChatMessages(
     resolvedChat.subject ||
     "Contact";
 
-  const chatMessages: ChatMessage[] = rawRows.map((row) => {
+  const lines: string[] = [];
+  for (const row of rawRows) {
     let senderDisplay: string;
     if (row.fromMe) {
       senderDisplay = ownerName;
@@ -574,20 +578,14 @@ export async function exportChatMessages(
       senderDisplay = defaultPeerIdentifier;
     }
 
-    return {
-      id: row.id,
-      chatRowId: row.chatRowId,
-      fromMe: Boolean(row.fromMe),
-      timestamp: row.timestamp,
-      textData: row.textData,
-      senderNameOrPhone: senderDisplay,
-    };
-  });
+    lines.push(
+      `${formatWhatsAppTimestamp(row.timestamp)} ${senderDisplay}: ${row.textData}`,
+    );
+  }
 
-  const formatted = formatExportedChat(chatMessages);
   return {
-    text: formatted,
-    messageCount: chatMessages.length,
+    text: lines.join("\n"),
+    messageCount: lines.length,
   };
 }
 
@@ -631,6 +629,53 @@ export async function searchMessages(
   limit?: number,
 ): Promise<SearchMessageResult[]> {
   const { startTime, endTime } = parseDateRange(filterOpts);
+
+  const mapRows = (
+    rows: {
+      messageId: number;
+      chatId: number;
+      fromMe: number;
+      timestamp: number;
+      textData: string;
+      groupName: string | null;
+      senderUser: string | null;
+      phoneUser: string | null;
+      username: string | null;
+      participantLabel: string | null;
+      peerPhoneUser: string | null;
+    }[],
+  ): SearchMessageResult[] =>
+    rows.map((r) => {
+      let senderDisplay: string;
+      if (r.fromMe) {
+        senderDisplay = "You";
+      } else if (r.participantLabel && r.participantLabel.trim()) {
+        senderDisplay = r.participantLabel.trim();
+      } else if (r.username && r.username.trim()) {
+        senderDisplay = r.username.trim();
+      } else if (r.phoneUser) {
+        senderDisplay = formatSenderPhone(r.phoneUser);
+      } else if (r.senderUser) {
+        senderDisplay = formatSenderPhone(r.senderUser);
+      } else if (r.peerPhoneUser) {
+        senderDisplay = formatSenderPhone(r.peerPhoneUser);
+      } else {
+        senderDisplay = "Unknown";
+      }
+
+      const groupName =
+        r.groupName ||
+        (r.peerPhoneUser ? formatSenderPhone(r.peerPhoneUser) : "Direct Chat");
+
+      return {
+        messageId: r.messageId,
+        chatId: r.chatId,
+        groupName,
+        senderDisplay,
+        timestamp: r.timestamp,
+        textData: r.textData,
+      };
+    });
 
   let sqlQuery = `
     SELECT 
@@ -695,35 +740,5 @@ export async function searchMessages(
     >(sqlQuery)
     .all(...params);
 
-  return rows.map((r) => {
-    let senderDisplay: string;
-    if (r.fromMe) {
-      senderDisplay = "You";
-    } else if (r.participantLabel && r.participantLabel.trim()) {
-      senderDisplay = r.participantLabel.trim();
-    } else if (r.username && r.username.trim()) {
-      senderDisplay = r.username.trim();
-    } else if (r.phoneUser) {
-      senderDisplay = formatSenderPhone(r.phoneUser);
-    } else if (r.senderUser) {
-      senderDisplay = formatSenderPhone(r.senderUser);
-    } else if (r.peerPhoneUser) {
-      senderDisplay = formatSenderPhone(r.peerPhoneUser);
-    } else {
-      senderDisplay = "Unknown";
-    }
-
-    const groupName =
-      r.groupName ||
-      (r.peerPhoneUser ? formatSenderPhone(r.peerPhoneUser) : "Direct Chat");
-
-    return {
-      messageId: r.messageId,
-      chatId: r.chatId,
-      groupName,
-      senderDisplay,
-      timestamp: r.timestamp,
-      textData: r.textData,
-    };
-  });
+  return mapRows(rows);
 }

@@ -128,6 +128,31 @@ export function getCommonContacts(filePaths: string[]): string[] {
   if (isAllDbLists) {
     const db = getWapeDb();
     const cleanNames = filePaths.map((p) => normalizeListName(p));
+    // INTERSECT over the (list_id, contact_id) primary key is an order of
+    // magnitude faster than grouping joined contacts. Duplicate targets
+    // keep the previous GROUP BY semantics (a repeated list can never reach
+    // HAVING COUNT(DISTINCT ...) = N), so they fall through to it.
+    const hasDuplicates = new Set(cleanNames).size !== cleanNames.length;
+    if (!hasDuplicates) {
+      const listIds = cleanNames.map((name) => {
+        const row = db
+          .query(`SELECT id FROM lists WHERE name = ?`)
+          .get(name) as { id: number } | null;
+        return row?.id ?? -1;
+      });
+      const intersectSql = listIds
+        .map(() => `SELECT contact_id FROM list_contacts WHERE list_id = ?`)
+        .join(" INTERSECT ");
+      const rows = db
+        .query(
+          `SELECT c.phone
+           FROM contacts c
+           JOIN (${intersectSql}) x ON x.contact_id = c.id
+           ORDER BY c.phone ASC`,
+        )
+        .all(...listIds) as { phone: string }[];
+      return rows.map((r) => r.phone);
+    }
     const placeholders = cleanNames.map(() => "?").join(",");
     const rows = db
       .query(
@@ -218,10 +243,11 @@ export function getInventoryStats(
       .get(listB.id) as { cnt: number };
     const commonRow = db
       .query(
-        `SELECT COUNT(*) as cnt
-         FROM list_contacts lc1
-         JOIN list_contacts lc2 ON lc1.contact_id = lc2.contact_id
-         WHERE lc1.list_id = ? AND lc2.list_id = ?`,
+        `SELECT COUNT(*) as cnt FROM (
+           SELECT contact_id FROM list_contacts WHERE list_id = ?
+           INTERSECT
+           SELECT contact_id FROM list_contacts WHERE list_id = ?
+         )`,
       )
       .get(listA.id, listB.id) as { cnt: number };
 

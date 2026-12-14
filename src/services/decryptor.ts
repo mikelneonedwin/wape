@@ -1,4 +1,3 @@
-import { input } from "@inquirer/prompts";
 import { spawn } from "node:child_process";
 import { createDecipheriv, createHash, createHmac } from "node:crypto";
 import {
@@ -220,17 +219,19 @@ export async function tryDecryptCrypt15Native(
   try {
     const decipher = createDecipheriv("aes-256-gcm", aesKey, iv);
     decipher.setAuthTag(trailer.subarray(0, 16));
-    const inflate = createInflate({ chunkSize: 256 * 1024 });
+    // 4 MiB read/write buffers (1 MiB inflate chunks) cut pipeline overhead
+    // versus 1 MiB reads on this CPU-bound decrypt+inflate path.
+    const inflate = createInflate({ chunkSize: 1024 * 1024 });
 
     await pipeline(
       createReadStream(backupPath, {
         start: headerLength,
         end: fileSize - 33,
-        highWaterMark: 1024 * 1024,
+        highWaterMark: 4 * 1024 * 1024,
       }),
       decipher,
       inflate,
-      createWriteStream(tempPath, { highWaterMark: 1024 * 1024 }),
+      createWriteStream(tempPath, { highWaterMark: 4 * 1024 * 1024 }),
     );
 
     if (!isSqliteDatabase(tempPath)) {
@@ -350,6 +351,9 @@ export async function ensureDecryptedDatabase(options?: {
         `\n🔑 WhatsApp backup decryption key is required for:\n${pc.bold(backupPath)}\n`,
       ),
     );
+    // Loaded lazily: the prompt library is heavy and only needed when no
+    // key was supplied through options, environment, or config.
+    const { input } = await import("@inquirer/prompts");
     key = await input({
       message: "Enter your 64-character WhatsApp decryption key (hex string):",
       validate: (val) => {
