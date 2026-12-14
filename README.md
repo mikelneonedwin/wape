@@ -256,6 +256,29 @@ wape groups --history "Design"
 wape groups --history --rank
 ```
 
+### Group Lookup (`wape lookup`, `wape groups lookup`)
+
+Look groups up by name or part of a name when a scan surfaces a new invite link to a group you think you already know. Every match gets a plain verdict: `[Still in]` when the group is in your current backup and you have not exited it, `[Left]` when you exited it or it is no longer in your current backup but your own scan history, a room, or your ignored groups show you were in it, and the lookup says so plainly when there is no such group in your current backup or saved history at all. A group known only from one-off scans of other people's backups is marked `[Not in your backup]` instead of being reported as left, since those scans prove nothing about your own membership. Lookup spans your own backup and every one-off collection you have scanned: after the verdict, each collection is listed separately with its label and owner where known, the total member count it had when last scanned, and that date, so the same group can show different counts in different collections at different times. Scans recorded before member counts were kept show the distinct Nigerian contacts recorded for that collection instead of a guessed total. Matching is word-based rather than a full-text match: every word you type must appear somewhere in the group name or its parent community, in any case including non-ASCII letters, but the words need not be next to each other or in order, so `wape lookup alpha club` surfaces Alpha Tech Club and a single word behaves as a plain substring search. Exact and contiguous phrase matches still rank first, and two groups with the same name are listed separately by JID. Type the name unquoted with as many words as you like, and use `--` before a name that starts with a dash. The same unquoted multi-word names work on `wape groups <name...>`, `wape oneoff groups <name...>`, and `wape find <room> <name...>`.
+
+Passing `-k` or `--label` treats the backup being checked as a one-off collection: still-in and left then describe that backup's owner, absence from it never counts as you leaving, and your own history is still listed separately. On lookup commands `-l` means `--limit` (as on `wape groups list`), so the backup label is spelled `--label` in long form only.
+
+```bash
+# Look up by part of a name, unquoted and in any case (every word counts)
+wape lookup Alpha Tech
+wape lookup ALPHA
+wape groups lookup alpha tech
+
+# Prompt for the name when run interactively with no query
+wape lookup
+
+# Limit matches
+wape lookup alpha --limit 5
+
+# Check a one-off backup itself, with its label or owner named in the verdicts
+wape lookup alpha -b /path/to/client.crypt15 -k <key> --label "Alice Work Phone"
+wape lookup alpha -b /path/to/client.crypt15 -k <key>
+```
+
 ### Group Audits (`wape groups audit`)
 
 Audit your WhatsApp groups to manage room demographics or identify inactive, spam, or exitable groups to leave and prune:
@@ -439,7 +462,7 @@ wape chats search "modools" --since 7d --limit 10
 
 ## 🧰 Ad-Hoc & Secondary Backups
 
-You do not need separate commands to inspect one-off or client backups. Any command that reads backup data (`scan`, `bundle`, `groups`, `chats`, `links`) accepts `-b, --backup <path>`, `-k, --key <hex>`, and optional `-l, --label <name>`.
+You do not need separate commands to inspect one-off or client backups. Any command that reads backup data (`scan`, `bundle`, `groups`, `lookup`, `chats`, `links`) accepts `-b, --backup <path>`, `-k, --key <hex>`, and optional `-l, --label <name>`.
 
 When passed, `wape` decrypts and processes that database without overwriting your global `~/.wape/config.json`. The optional `--label` flag tags contact provenance so you can later trace numbers back to that specific client or phone using `wape source`.
 

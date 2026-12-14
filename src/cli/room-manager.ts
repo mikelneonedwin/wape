@@ -21,6 +21,10 @@ import {
   type ContactProvenanceGroup,
   type Room,
 } from "../services/wape-store";
+import type {
+  CheckedBackupKind,
+  GroupLookupResult,
+} from "../services/group-lookup";
 import { formatPhoneNumber } from "../services/phone";
 import { printIgnoredGroups } from "./ignore-manager";
 import { searchCheckbox } from "./search-checkbox";
@@ -455,6 +459,239 @@ export function printGroups(
     }
     console.log("");
   }
+
+  console.log("=".repeat(75) + "\n");
+}
+
+function formatLookupDate(timestamp: number | null | undefined): string {
+  if (!timestamp) return "";
+  return new Date(timestamp).toLocaleDateString(undefined, {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+}
+
+function formatGroupLookupStatusBadge(input: {
+  result: GroupLookupResult;
+  checkedBackupKind?: CheckedBackupKind;
+}): string {
+  const { result, checkedBackupKind } = input;
+  switch (result.status) {
+    case "still-in":
+      return pc.green(pc.bold("[Still in]"));
+    case "left":
+      return pc.yellow(pc.bold("[Left]"));
+    case "not-in-your-backup":
+      return pc.dim(
+        pc.bold(
+          checkedBackupKind === "adhoc"
+            ? "[Not in checked backup]"
+            : "[Not in your backup]",
+        ),
+      );
+    case "unknown":
+      return pc.yellow(pc.bold("[Unknown]"));
+  }
+}
+
+/**
+ * Prints group lookup matches with a plain membership verdict for each group:
+ * whether you are still in it, left it, or only know it from a one-off scan
+ * of someone else's backup. Member counts come from the backup being checked
+ * when the group is in it, and every recorded collection (your own backup
+ * and each one-off collection) is then listed with the member count it had
+ * when that collection was last scanned.
+ */
+export function printGroupLookupResults(options: {
+  results: GroupLookupResult[];
+  query: string;
+  totalMatches?: number;
+  backupError?: string;
+  checkedBackupKind?: CheckedBackupKind;
+  checkedBackupLabel?: string;
+}): void {
+  const { results, query } = options;
+  const totalMatches = options.totalMatches ?? results.length;
+
+  console.log(pc.cyan("\n" + "=".repeat(75)));
+  console.log(
+    pc.bold(
+      pc.cyan(
+        `🔍 GROUP LOOKUP: "${query}" (${totalMatches} match${totalMatches === 1 ? "" : "es"})`,
+      ),
+    ),
+  );
+  console.log("=".repeat(75));
+
+  if (options?.backupError) {
+    console.log(
+      pc.yellow(
+        `\nCould not check the current backup (${options.backupError}). Statuses below are based on saved wape history only.`,
+      ),
+    );
+  }
+
+  if (options?.checkedBackupKind === "adhoc") {
+    console.log(
+      pc.yellow(
+        `\nChecking a one-off backup${options.checkedBackupLabel ? ` (${options.checkedBackupLabel})` : ""}. Still-in and left below describe that backup's owner, and your own history is listed separately.`,
+      ),
+    );
+  }
+
+  console.log("");
+
+  results.forEach((result, idx) => {
+    const num = pc.dim((idx + 1).toString().padStart(3, " ") + ".");
+    const badge = formatGroupLookupStatusBadge({
+      result,
+      checkedBackupKind: options.checkedBackupKind,
+    });
+    const community = result.communityName
+      ? `${pc.cyan(`[🏛️  ${result.communityName}]`)} • `
+      : `${pc.dim("[Standalone]")} • `;
+
+    const checkedBackupNoun =
+      options?.checkedBackupKind === "adhoc"
+        ? "checked backup"
+        : "current backup";
+    let countLabel = "";
+    if (result.currentParticipantCount !== null) {
+      countLabel =
+        result.currentParticipantCount > 0
+          ? ` ${pc.dim(`(${result.currentParticipantCount.toLocaleString()} members in ${checkedBackupNoun})`)}`
+          : ` ${pc.dim(`(no members recorded in ${checkedBackupNoun})`)}`;
+    } else if (result.historicalParticipantCount !== null) {
+      countLabel = ` ${pc.dim(`(${result.historicalParticipantCount.toLocaleString()} members when last scanned)`)}`;
+    } else if (!result.inCurrentBackup && result.recordedContactCount > 0) {
+      countLabel = ` ${pc.dim(`(${result.recordedContactCount.toLocaleString()} Nigerian contacts recorded)`)}`;
+    }
+
+    console.log(
+      `  ${num} ${badge} ${community}${pc.bold(result.subject)}${countLabel}`,
+    );
+
+    const details: string[] = [];
+    const isAdhocChecked = options?.checkedBackupKind === "adhoc";
+    const checkedOwnerSubject = isAdhocChecked
+      ? `The owner of the checked one-off backup${options?.checkedBackupLabel ? ` (${options.checkedBackupLabel})` : ""}`
+      : "You";
+    const hasOwnEvidence =
+      result.hasOwnHistory ||
+      result.rooms.length > 0 ||
+      result.ignoredAt !== null;
+
+    if (result.status === "still-in") {
+      details.push(
+        isAdhocChecked
+          ? `${checkedOwnerSubject} is still in this group.`
+          : "You're still in this group.",
+      );
+    } else if (result.status === "left" && result.inCurrentBackup) {
+      details.push(
+        isAdhocChecked
+          ? `${checkedOwnerSubject} left this group, but its chat is still in the checked backup.`
+          : "You left this group, but its chat is still in your current backup.",
+      );
+    } else if (result.status === "left") {
+      details.push(
+        "You were in this group, and it is no longer in your current backup.",
+      );
+    } else if (result.status === "not-in-your-backup" && isAdhocChecked) {
+      details.push(
+        hasOwnEvidence
+          ? "You were in this group in your own scan history, but it is not in the checked one-off backup."
+          : "It is not in the checked one-off backup either.",
+      );
+    } else if (
+      result.status === "not-in-your-backup" &&
+      !hasOwnEvidence &&
+      result.hasOneoffHistory
+    ) {
+      details.push(
+        "No record of you being in this group. It was only seen in one-off collections.",
+      );
+    } else if (result.status === "unknown" && result.inCurrentBackup) {
+      details.push(
+        "This chat is in the backup with no recorded participants, so membership cannot be told from the backup.",
+      );
+    } else if (result.status === "unknown" && result.hasOwnHistory) {
+      details.push(
+        "You were in this group, but the current backup could not be checked.",
+      );
+    } else if (result.status === "unknown" && result.hasOneoffHistory) {
+      details.push(
+        "This group was seen in a one-off scan, but the current backup could not be checked.",
+      );
+    }
+
+    const sortedSources = [...result.historySources].sort((a, b) => {
+      const rankA = a.type === "oneoff" ? 1 : 0;
+      const rankB = b.type === "oneoff" ? 1 : 0;
+      return rankA - rankB || b.scannedAt - a.scannedAt;
+    });
+    for (const source of sortedSources) {
+      const participantCount = source.participantCount ?? null;
+      const recorded = source.recordedContactCount ?? 0;
+
+      if (source.type === "oneoff") {
+        const owner = source.ownerPhone
+          ? ` (owner ${formatPhoneNumber(source.ownerPhone)})`
+          : "";
+        if (participantCount !== null) {
+          details.push(
+            `One-off collection "${source.label}"${owner}: ${participantCount.toLocaleString()} members on ${formatLookupDate(source.participantCountAt ?? source.scannedAt)}.`,
+          );
+        } else if (recorded > 0) {
+          details.push(
+            `One-off collection "${source.label}"${owner}: seen on ${formatLookupDate(source.scannedAt)}, ${recorded.toLocaleString()} Nigerian contact(s) recorded (no total member count recorded then).`,
+          );
+        } else {
+          details.push(
+            `One-off collection "${source.label}"${owner}: seen on ${formatLookupDate(source.scannedAt)}.`,
+          );
+        }
+      } else if (participantCount !== null) {
+        details.push(
+          `Your backup: ${participantCount.toLocaleString()} members on ${formatLookupDate(source.participantCountAt ?? source.scannedAt)}.`,
+        );
+      } else if (recorded > 0) {
+        details.push(
+          `Your backup: last scanned on ${formatLookupDate(source.scannedAt)}, ${recorded.toLocaleString()} Nigerian contact(s) recorded (no total member count recorded then).`,
+        );
+      } else {
+        details.push(
+          `Your backup: last scanned on ${formatLookupDate(source.scannedAt)}.`,
+        );
+      }
+    }
+
+    if (
+      sortedSources.length === 0 &&
+      !result.inCurrentBackup &&
+      result.historicalParticipantCount === null &&
+      result.recordedContactCount > 0 &&
+      (result.hasOwnHistory || result.hasOneoffHistory)
+    ) {
+      details.push(
+        `No total member count was recorded at that time; ${result.recordedContactCount.toLocaleString()} Nigerian contact(s) were recorded from it.`,
+      );
+    }
+
+    if (result.rooms.length > 0) {
+      details.push(`In room(s): ${result.rooms.join(", ")}.`);
+    }
+    if (result.ignoredAt) {
+      details.push(`Ignored on ${formatLookupDate(result.ignoredAt)}.`);
+    }
+    details.push(`JID: ${result.jid}`);
+
+    for (const detail of details) {
+      console.log(`     ${pc.dim(detail)}`);
+    }
+    console.log("");
+  });
 
   console.log("=".repeat(75) + "\n");
 }

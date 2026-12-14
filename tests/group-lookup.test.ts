@@ -1,0 +1,713 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import type { GroupSummary } from "../src/services/extractor";
+import { resolveGroupLookup } from "../src/services/group-lookup";
+import {
+  recordScanProvenance,
+  searchGroupHistory,
+  searchOneoffGroups,
+  type GroupHistoryItem,
+  type IgnoredGroup,
+  type Room,
+} from "../src/services/wape-store";
+import { applySyncSnapshot, createSyncSnapshot } from "../src/services/sync";
+
+function makeCurrentGroup(
+  overrides: Partial<GroupSummary> & { subject: string },
+): GroupSummary {
+  return {
+    jidRowId: overrides.jidRowId ?? 101,
+    jidString: overrides.jidString ?? "111111@g.us",
+    subject: overrides.subject,
+    groupType: overrides.groupType ?? 0,
+    communityName: overrides.communityName ?? null,
+    participantCount: overrides.participantCount ?? 10,
+    isCommunityRoot: overrides.isCommunityRoot ?? false,
+    isAnnouncement: overrides.isAnnouncement ?? false,
+    isSubgroup: overrides.isSubgroup ?? false,
+    isStandalone: overrides.isStandalone ?? true,
+  };
+}
+
+function makeHistory(
+  overrides: Partial<GroupHistoryItem> & { jid: string; subject: string },
+): GroupHistoryItem {
+  return {
+    jid: overrides.jid,
+    subject: overrides.subject,
+    communityName: overrides.communityName ?? null,
+    lastScannedAt: overrides.lastScannedAt ?? 1_700_000_000_000,
+    ownLastScannedAt: overrides.ownLastScannedAt ?? 1_700_000_000_000,
+    otherLastScannedAt: overrides.otherLastScannedAt ?? null,
+    participantCount: overrides.participantCount ?? null,
+    participantCountAt: overrides.participantCountAt ?? null,
+    recordedContactCount: overrides.recordedContactCount ?? 0,
+    sources: overrides.sources ?? [
+      {
+        type: "primary",
+        label: "Primary Backup",
+        ownerPhone: null,
+        scannedAt: 1_700_000_000_000,
+      },
+    ],
+    hasOwnHistory: overrides.hasOwnHistory ?? true,
+    hasOneoffHistory: overrides.hasOneoffHistory ?? false,
+  };
+}
+
+function makeRoom(overrides: Partial<Room> & { id: string }): Room {
+  return {
+    id: overrides.id,
+    groupIds: overrides.groupIds ?? [],
+    groupJidRowIds: overrides.groupJidRowIds ?? overrides.groupIds ?? [],
+    groupNames: overrides.groupNames ?? [],
+    targetList: overrides.targetList ?? null,
+    createdAt: overrides.createdAt ?? 1_600_000_000_000,
+    updatedAt: overrides.updatedAt ?? 1_600_000_000_000,
+  };
+}
+
+const noRooms: Room[] = [];
+const noIgnored: IgnoredGroup[] = [];
+
+describe("resolveGroupLookup", () => {
+  it("reports still-in with the current count and keeps the older scanned count", () => {
+    const results = resolveGroupLookup({
+      query: "alpha",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Tech",
+          jidRowId: 201,
+          jidString: "120363201@g.us",
+          participantCount: 1234,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [
+        makeHistory({
+          jid: "120363201@g.us",
+          subject: "Alpha Tech",
+          participantCount: 1000,
+          participantCountAt: 1_700_000_000_000,
+          recordedContactCount: 40,
+        }),
+      ],
+      rooms: [
+        makeRoom({
+          id: "gunner",
+          groupIds: [201],
+          groupNames: ["Alpha Tech"],
+        }),
+      ],
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.status).toBe("still-in");
+    expect(results[0]?.currentParticipantCount).toBe(1234);
+    expect(results[0]?.historicalParticipantCount).toBe(1000);
+    expect(results[0]?.rooms).toEqual(["gunner"]);
+  });
+
+  it("reports left when the group is exited in the current backup", () => {
+    const results = resolveGroupLookup({
+      query: "Alpha Discussion",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Discussion Forum",
+          jidRowId: 202,
+          jidString: "120363202@g.us",
+          participantCount: 15,
+        }),
+      ],
+      exitedJidRowIds: [202],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.status).toBe("left");
+    expect(results[0]?.inCurrentBackup).toBe(true);
+    expect(results[0]?.isExitedInCurrentBackup).toBe(true);
+    expect(results[0]?.currentParticipantCount).toBe(15);
+  });
+
+  it("reports left from own scan history when the group is gone from the backup", () => {
+    const results = resolveGroupLookup({
+      query: "old",
+      currentGroups: [],
+      exitedJidRowIds: [],
+      history: [
+        makeHistory({
+          jid: "120363203@g.us",
+          subject: "Old Alpha Group",
+          participantCount: 42,
+          participantCountAt: 1_700_000_000_000,
+          recordedContactCount: 3,
+        }),
+      ],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.status).toBe("left");
+    expect(results[0]?.inCurrentBackup).toBe(false);
+    expect(results[0]?.historicalParticipantCount).toBe(42);
+  });
+
+  it("reports unknown from own history when the current backup could not be checked", () => {
+    const results = resolveGroupLookup({
+      query: "old",
+      currentGroups: undefined,
+      history: [
+        makeHistory({
+          jid: "120363203@g.us",
+          subject: "Old Alpha Group",
+          participantCount: 42,
+          participantCountAt: 1_700_000_000_000,
+        }),
+      ],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results[0]?.status).toBe("unknown");
+    expect(results[0]?.historicalParticipantCount).toBe(42);
+  });
+
+  it("does not claim you left a group only seen in someone else's one-off scan", () => {
+    const results = resolveGroupLookup({
+      query: "client",
+      currentGroups: [],
+      exitedJidRowIds: [],
+      history: [
+        makeHistory({
+          jid: "120363204@g.us",
+          subject: "Client Alpha Group",
+          participantCount: 9,
+          participantCountAt: 1_700_000_000_000,
+          ownLastScannedAt: null,
+          otherLastScannedAt: 1_700_000_000_000,
+          hasOwnHistory: false,
+          hasOneoffHistory: true,
+          sources: [
+            {
+              type: "oneoff",
+              label: "Alice Work Phone",
+              ownerPhone: "08099998888",
+              scannedAt: 1_700_000_000_000,
+            },
+          ],
+        }),
+      ],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.status).toBe("not-in-your-backup");
+    expect(results[0]?.hasOwnHistory).toBe(false);
+    expect(results[0]?.historySources[0]?.label).toBe("Alice Work Phone");
+  });
+
+  it("keeps duplicate names as separate groups and ranks exact matches first", () => {
+    const results = resolveGroupLookup({
+      query: "alpha",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Aardvark Alpha Club",
+          jidRowId: 301,
+          jidString: "120363301@g.us",
+          participantCount: 5,
+        }),
+        makeCurrentGroup({
+          subject: "Alpha",
+          jidRowId: 302,
+          jidString: "120363302@g.us",
+          participantCount: 7,
+        }),
+        makeCurrentGroup({
+          subject: "Alpha",
+          jidRowId: 303,
+          jidString: "120363303@g.us",
+          participantCount: 99,
+        }),
+      ],
+      exitedJidRowIds: [303],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results.map((r) => r.jidRowId)).toEqual([302, 301, 303]);
+    expect(results[0]?.status).toBe("still-in");
+    expect(results[1]?.status).toBe("still-in");
+    expect(results[2]?.status).toBe("left");
+    expect(results[2]?.currentParticipantCount).toBe(99);
+  });
+
+  it("surfaces room-only and ignored-only groups as left evidence", () => {
+    const results = resolveGroupLookup({
+      query: "alpha",
+      currentGroups: [],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: [
+        makeRoom({
+          id: "old-room",
+          groupIds: ["120363999@g.us"],
+          groupNames: ["Forgotten Alpha"],
+          createdAt: 1_600_000_000_000,
+        }),
+      ],
+      ignoredGroups: [
+        {
+          jid: "120363888@g.us",
+          subject: "Ignored Alpha",
+          communityName: null,
+          ignoredAt: 1_650_000_000_000,
+        },
+      ],
+    });
+
+    expect(results).toHaveLength(2);
+    const roomResult = results.find((r) => r.jid === "120363999@g.us");
+    const ignoredResult = results.find((r) => r.jid === "120363888@g.us");
+    expect(roomResult?.status).toBe("left");
+    expect(roomResult?.rooms).toEqual(["old-room"]);
+    expect(ignoredResult?.status).toBe("left");
+    expect(ignoredResult?.ignoredAt).toBe(1_650_000_000_000);
+  });
+
+  it("matches regardless of typed case and extra spaces", () => {
+    const results = resolveGroupLookup({
+      query: "  ALPHA   TECH ",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "alpha tech",
+          jidRowId: 601,
+          jidString: "120363601@g.us",
+          participantCount: 4,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: [
+        makeRoom({
+          id: "old-room",
+          groupIds: ["120363602@g.us"],
+          groupNames: ["Forgotten Alpha Tech Group"],
+        }),
+      ],
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results.map((r) => r.subject)).toContain("alpha tech");
+    expect(results[0]?.status).toBe("still-in");
+
+    const roomOnly = resolveGroupLookup({
+      query: "FORGOTTEN",
+      currentGroups: [],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: [
+        makeRoom({
+          id: "old-room",
+          groupIds: ["120363602@g.us"],
+          groupNames: ["Forgotten Alpha"],
+        }),
+      ],
+      ignoredGroups: noIgnored,
+    });
+    expect(roomOnly).toHaveLength(1);
+    expect(roomOnly[0]?.status).toBe("left");
+  });
+
+  it("reports unknown for a current chat with no recorded participants", () => {
+    const results = resolveGroupLookup({
+      query: "empty alpha",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Empty Alpha Group",
+          jidRowId: 801,
+          jidString: "120363801@g.us",
+          participantCount: 0,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.status).toBe("unknown");
+    expect(results[0]?.inCurrentBackup).toBe(true);
+    expect(results[0]?.currentParticipantCount).toBe(0);
+  });
+
+  it("surfaces groups when every typed word appears in the name, in any order", () => {
+    const current = [
+      makeCurrentGroup({
+        subject: "Alpha Tech Club",
+        jidRowId: 701,
+        jidString: "120363701@g.us",
+        participantCount: 8,
+      }),
+      makeCurrentGroup({
+        subject: "Alpha Beta Tech",
+        jidRowId: 702,
+        jidString: "120363702@g.us",
+        participantCount: 6,
+      }),
+    ];
+
+    // Skipped middle word and reversed word order both still match,
+    // because every typed word appears in the group name.
+    const skippedMiddle = resolveGroupLookup({
+      query: "alpha club",
+      currentGroups: current,
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+    expect(skippedMiddle.map((r) => r.subject)).toEqual(["Alpha Tech Club"]);
+
+    const reversed = resolveGroupLookup({
+      query: "club tech alpha",
+      currentGroups: current,
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+    expect(reversed.map((r) => r.subject)).toEqual(["Alpha Tech Club"]);
+
+    // A contiguous phrase still ranks ahead of a words-only match,
+    // even when the words-only name sorts first alphabetically.
+    const phraseFirst = resolveGroupLookup({
+      query: "alpha tech",
+      currentGroups: current,
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+    expect(phraseFirst.map((r) => r.subject)).toEqual([
+      "Alpha Tech Club",
+      "Alpha Beta Tech",
+    ]);
+
+    const missingWord = resolveGroupLookup({
+      query: "alpha missing",
+      currentGroups: current,
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+    expect(missingWord).toEqual([]);
+  });
+
+  it("treats a checked one-off backup as its owner's membership, not yours", () => {
+    const results = resolveGroupLookup({
+      query: "alpha",
+      checkedBackupKind: "adhoc",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Tech",
+          jidRowId: 501,
+          jidString: "120363501@g.us",
+          participantCount: 12,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [
+        makeHistory({
+          jid: "120363502@g.us",
+          subject: "Alpha Heritage",
+          participantCount: 42,
+          participantCountAt: 1_700_000_000_000,
+        }),
+      ],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results.map((r) => r.subject)).toEqual([
+      "Alpha Tech",
+      "Alpha Heritage",
+    ]);
+    expect(results[0]?.status).toBe("still-in");
+    // Absence from the one-off backup must not turn your own history into "left".
+    expect(results[1]?.status).toBe("not-in-your-backup");
+    expect(results[1]?.historicalParticipantCount).toBe(42);
+  });
+
+  it("returns no results when nothing matches anywhere", () => {
+    const results = resolveGroupLookup({
+      query: "nonexistent",
+      currentGroups: [
+        makeCurrentGroup({ subject: "Alpha Tech", participantCount: 3 }),
+      ],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toEqual([]);
+  });
+});
+
+describe("searchGroupHistory", () => {
+  let homeDir = "";
+  let previousHome = "";
+
+  beforeEach(() => {
+    previousHome = process.env.WAPE_HOME ?? "";
+    homeDir = mkdtempSync(join(tmpdir(), "wape-lookup-test-"));
+    process.env.WAPE_HOME = homeDir;
+  });
+
+  afterEach(() => {
+    if (previousHome) {
+      process.env.WAPE_HOME = previousHome;
+    } else {
+      delete process.env.WAPE_HOME;
+    }
+    rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  it("aggregates primary and one-off scans with the latest recorded member count", async () => {
+    recordScanProvenance({
+      type: "primary",
+      label: "Primary Backup",
+      ownerPhone: "08012345678",
+      groups: [
+        {
+          jid: "120363401@g.us",
+          subject: "Alpha Tech",
+          communityName: null,
+          phones: ["08011111111", "08022222222"],
+          participantCount: 100,
+        },
+      ],
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    recordScanProvenance({
+      type: "oneoff",
+      label: "Alice Work Phone",
+      ownerPhone: "08099998888",
+      groups: [
+        {
+          jid: "120363401@g.us",
+          subject: "Alpha Tech",
+          communityName: null,
+          phones: ["08022222222", "08033333333"],
+          participantCount: 120,
+        },
+      ],
+    });
+
+    const results = searchGroupHistory("alpha");
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.participantCount).toBe(120);
+    expect(results[0]?.recordedContactCount).toBe(3);
+    expect(results[0]?.hasOwnHistory).toBe(true);
+    expect(results[0]?.hasOneoffHistory).toBe(true);
+    expect(results[0]?.ownLastScannedAt).not.toBeNull();
+    expect(results[0]?.otherLastScannedAt).not.toBeNull();
+    expect(
+      (results[0]?.otherLastScannedAt ?? 0) >
+        (results[0]?.ownLastScannedAt ?? 0),
+    ).toBe(true);
+
+    const ownSource = results[0]?.sources.find((s) => s.type === "primary");
+    const otherSource = results[0]?.sources.find((s) => s.type === "oneoff");
+    expect(ownSource?.participantCount).toBe(100);
+    expect(otherSource?.participantCount).toBe(120);
+    expect(ownSource?.recordedContactCount).toBe(2);
+    expect(otherSource?.recordedContactCount).toBe(2);
+    expect(otherSource?.ownerPhone).toBe("08099998888");
+    expect(otherSource?.participantCountAt).not.toBeNull();
+  });
+
+  it("leaves the member count null for scans recorded before counts were stored", () => {
+    recordScanProvenance({
+      type: "primary",
+      label: "Primary Backup",
+      groups: [
+        {
+          jid: "120363402@g.us",
+          subject: "Legacy Alpha Group",
+          communityName: null,
+          phones: ["08011111111"],
+        },
+      ],
+    });
+
+    const results = searchGroupHistory("legacy");
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.participantCount).toBeNull();
+    expect(results[0]?.recordedContactCount).toBe(1);
+    expect(results[0]?.sources[0]?.participantCount).toBeNull();
+    expect(results[0]?.sources[0]?.recordedContactCount).toBe(1);
+    expect(searchGroupHistory("does-not-exist")).toEqual([]);
+  });
+
+  it("matches group names case-insensitively, including non-ASCII letters", () => {
+    recordScanProvenance({
+      type: "primary",
+      label: "Primary Backup",
+      groups: [
+        {
+          jid: "120363777@g.us",
+          subject: "Émile Älpha Club",
+          communityName: null,
+          phones: ["08011111111"],
+          participantCount: 33,
+        },
+      ],
+    });
+    recordScanProvenance({
+      type: "oneoff",
+      label: "Alice Work Phone",
+      ownerPhone: "08099998888",
+      groups: [
+        {
+          jid: "120363778@g.us",
+          subject: "Émile Älpha Forum",
+          communityName: null,
+          phones: ["08022222222"],
+          participantCount: 7,
+        },
+      ],
+    });
+
+    expect(
+      searchGroupHistory("émile älpha")
+        .map((g) => g.jid)
+        .sort(),
+    ).toEqual(["120363777@g.us", "120363778@g.us"].sort());
+    expect(searchGroupHistory("ÉMILE")).toHaveLength(2);
+    expect(searchGroupHistory("  émILE   ÄLPHA   CLUB ")).toHaveLength(1);
+    expect(searchOneoffGroups("émile").map((g) => g.jid)).toEqual([
+      "120363778@g.us",
+    ]);
+    expect(searchOneoffGroups("ÉMILE ÄLPHA FORUM")).toHaveLength(1);
+
+    // Every typed word must appear in the name, but they need not be
+    // contiguous or in order.
+    expect(searchGroupHistory("club émile")).toHaveLength(1);
+    expect(searchGroupHistory("club missingword")).toHaveLength(0);
+    expect(searchOneoffGroups("forum émile")).toHaveLength(1);
+  });
+
+  it("syncs participant counts and keeps the newest count on merge", async () => {
+    const dirA = homeDir;
+    const dirB = mkdtempSync(join(tmpdir(), "wape-lookup-sync-b-"));
+
+    try {
+      process.env.WAPE_HOME = dirA;
+      recordScanProvenance({
+        type: "oneoff",
+        label: "Client A",
+        ownerPhone: "08012345678",
+        groups: [
+          {
+            jid: "120363403@g.us",
+            subject: "Shared Alpha Group",
+            communityName: null,
+            phones: ["08011111111"],
+            participantCount: 50,
+          },
+        ],
+      });
+      const snapshotA = createSyncSnapshot();
+
+      process.env.WAPE_HOME = dirB;
+      applySyncSnapshot(snapshotA);
+      expect(searchGroupHistory("shared")?.[0]?.participantCount).toBe(50);
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      recordScanProvenance({
+        type: "oneoff",
+        label: "Client A",
+        ownerPhone: "08012345678",
+        groups: [
+          {
+            jid: "120363403@g.us",
+            subject: "Shared Alpha Group",
+            communityName: null,
+            phones: ["08011111111"],
+            participantCount: 70,
+          },
+        ],
+      });
+
+      // The older snapshot must not overwrite the newer count on device B.
+      applySyncSnapshot(snapshotA);
+      expect(searchGroupHistory("shared")?.[0]?.participantCount).toBe(70);
+
+      const snapshotB = createSyncSnapshot();
+      process.env.WAPE_HOME = dirA;
+      applySyncSnapshot(snapshotB);
+      expect(searchGroupHistory("shared")?.[0]?.participantCount).toBe(70);
+    } finally {
+      process.env.WAPE_HOME = dirA;
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("fetchAllGroups includeZeroParticipants", () => {
+  it("can include chats with no recorded participants for lookup", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { fetchAllGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY AUTOINCREMENT, jid_row_id INTEGER UNIQUE, subject TEXT, group_type INTEGER, hidden INTEGER, archived INTEGER, participation_status INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY AUTOINCREMENT, chat_row_id INTEGER NOT NULL, from_me INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE message_system_with_group_nodes (message_row_id INTEGER PRIMARY KEY, group_jid_row_id INTEGER, group_node_type INTEGER, group_subject TEXT, version INTEGER);
+    `);
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server) VALUES (1, '2348011111111', 's.whatsapp.net')`,
+    );
+    sqlite.run(
+      `INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES (1, 300, 'Empty Alpha Group', 0)`,
+    );
+    sqlite.run(
+      `INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES (2, 301, 'Normal Alpha Group', 0)`,
+    );
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id) VALUES (301, 1)`,
+    );
+
+    const db = drizzle({ client: sqlite, schema });
+
+    const defaultGroups = await fetchAllGroups(db);
+    expect(defaultGroups.map((g) => g.subject)).toEqual(["Normal Alpha Group"]);
+
+    const lookupGroups = await fetchAllGroups(db, {
+      includeZeroParticipants: true,
+    });
+    const empty = lookupGroups.find((g) => g.subject === "Empty Alpha Group");
+    expect(empty?.participantCount).toBe(0);
+  });
+});

@@ -56,6 +56,7 @@ import {
   joinLinesInChunks,
   printContactSourceReport,
   printExitableAudit,
+  printGroupLookupResults,
   printGroups,
   printRoomAudit,
   printRoomDetail,
@@ -79,6 +80,7 @@ import {
   getAllKnownLists,
   getAppConfig,
   getContactProvenance,
+  getIgnoredGroups,
   getIgnoredJidSet,
   getRoomById,
   getRooms,
@@ -87,12 +89,15 @@ import {
   getLastAdhocScanFile,
   getWapeConfigFile,
   isGroupInRoom,
+  matchesGroupSearchTokens,
+  normalizeGroupSearchText,
   normalizeListName,
   recordScanProvenance,
   renameRoomId,
   saveAppConfig,
   saveLinks,
   saveNotedComparison,
+  searchGroupHistory,
   searchOneoffGroups,
   syncRoomsBatchToStore,
   type AppConfig,
@@ -101,12 +106,26 @@ import {
   type RecordProvenanceGroupItem,
   type Room,
 } from "../services/wape-store";
+import {
+  resolveGroupLookup,
+  type CheckedBackupKind,
+} from "../services/group-lookup";
 import { runWapeSync, type SyncReceivedCounts } from "../services/sync";
 
 const collectRepeatable = (
   value: string,
   previous: string[] = [],
 ): string[] => [...previous, value];
+
+/**
+ * Joins a variadic name argument (every word typed after the command) into
+ * one group name fragment with single spaces, preserving the typed case.
+ * Matching itself is case-insensitive downstream.
+ */
+const joinNameParts = (parts?: string | string[] | null): string =>
+  (Array.isArray(parts) ? parts.join(" ") : (parts ?? ""))
+    .replace(/\s+/g, " ")
+    .trim();
 
 const program = new Command();
 
@@ -600,6 +619,7 @@ async function executeGroupExport(
           subject: gMeta?.subject ?? `Group ${jidRowId}`,
           communityName: gMeta?.communityName ?? null,
           phones,
+          participantCount: gMeta?.participantCount ?? null,
         };
       },
     );
@@ -690,6 +710,7 @@ async function scanMultipleRooms(
         subject: gMeta?.subject ?? `Group ${jidRowId}`,
         communityName: gMeta?.communityName ?? null,
         phones,
+        participantCount: gMeta?.participantCount ?? null,
       };
     },
   );
@@ -1637,7 +1658,7 @@ oneoffCmd
  * One-off Groups Command Group
  */
 const oneoffGroupsCmd = oneoffCmd
-  .command("groups [query]")
+  .command("groups [query...]")
   .alias("group")
   .description("List and search WhatsApp groups scanned from one-off backups")
   .option("-l, --limit <number>", "Limit the number of results returned")
@@ -1645,14 +1666,15 @@ const oneoffGroupsCmd = oneoffCmd
     "--rank",
     "Sort groups by member count descending instead of scan date",
   )
-  .action((query?: string, options?: { limit?: string; rank?: boolean }) => {
+  .action((query?: string[], options?: { limit?: string; rank?: boolean }) => {
     handleOneoffGroupSearch(query, options);
   });
 
 function handleOneoffGroupSearch(
-  query?: string,
+  queryInput?: string | string[],
   options?: { limit?: string; rank?: boolean },
 ) {
+  const query = joinNameParts(queryInput) || undefined;
   const limitNum = options?.limit ? parseInt(options.limit, 10) : undefined;
   const results = searchOneoffGroups(query, {
     limit: limitNum,
@@ -1734,7 +1756,7 @@ function handleOneoffGroupSearch(
 }
 
 oneoffGroupsCmd
-  .command("search [query]")
+  .command("search [query...]")
   .description(
     "Search for groups scanned from one-off backups by name or parent community",
   )
@@ -1743,18 +1765,18 @@ oneoffGroupsCmd
     "--rank",
     "Sort groups by member count descending instead of scan date",
   )
-  .action((query?: string, options?: { limit?: string; rank?: boolean }) => {
+  .action((query?: string[], options?: { limit?: string; rank?: boolean }) => {
     handleOneoffGroupSearch(query, options);
   });
 
 oneoffCmd
-  .command("groups-search [query]", { hidden: true })
+  .command("groups-search [query...]", { hidden: true })
   .option("-l, --limit <number>", "Limit the number of search results returned")
   .option(
     "--rank",
     "Sort groups by member count descending instead of scan date",
   )
-  .action((query?: string, options?: { limit?: string; rank?: boolean }) => {
+  .action((query?: string[], options?: { limit?: string; rank?: boolean }) => {
     handleOneoffGroupSearch(query, options);
   });
 
@@ -3857,6 +3879,146 @@ async function handleUnignore(options?: { backup?: string; key?: string }) {
 }
 
 /**
+ * Group Lookup Handler
+ *
+ * Answers, for every group whose name contains the query: am I still in it,
+ * did I leave it, or is there no such group in my backup or scan history?
+ * The backup being checked decides still-in versus left when it can be read:
+ * your own primary backup by default, or a one-off collection passed with
+ * -k or --label, in which case the verdicts describe that backup's owner
+ * and your own history is reported separately. When no backup can be read,
+ * past scans (including every one-off collection), rooms, and ignored
+ * groups still answer from saved history, and the output says the current
+ * backup was not checked.
+ */
+async function handleGroupLookup(
+  queryParts?: string[],
+  options?: { backup?: string; key?: string; label?: string; limit?: string },
+) {
+  try {
+    // Every positional argument is part of the group name, so it can be
+    // typed unquoted. Matching is case-insensitive downstream.
+    let query = joinNameParts(queryParts);
+
+    if (!query) {
+      if (!process.stdout.isTTY) {
+        console.error(
+          pc.red(
+            `\n❌ Error: Please provide a group name or part of one, for example: wape lookup Alpha Tech\n`,
+          ),
+        );
+        process.exit(1);
+      }
+      query = joinNameParts(
+        await input({
+          message: "Group name (or part of it):",
+          validate: (val) =>
+            val.trim() ? true : "Group name cannot be empty.",
+        }),
+      );
+    }
+
+    let currentGroups: GroupSummary[] | undefined;
+    let exitedJidRowIds: Set<number> | undefined;
+    let backupError: string | undefined;
+    let checkedBackupLabel: string | undefined;
+
+    const checkedBackupKind: CheckedBackupKind =
+      options?.key || options?.label ? "adhoc" : "own";
+
+    try {
+      const dbPath = await ensureDecryptedDatabase({
+        backupPath: options?.backup,
+        backupKey: options?.key,
+      });
+      const db = getDatabase(dbPath);
+      currentGroups = await fetchAllGroups(db, {
+        includeZeroParticipants: true,
+      });
+      exitedJidRowIds = getExitedGroupJids(
+        db,
+        currentGroups.map((g) => g.jidRowId),
+      );
+
+      if (checkedBackupKind === "adhoc") {
+        const detectedOwner = await detectWhatsAppOwnerPhone(db);
+        checkedBackupLabel =
+          options?.label?.trim() ||
+          (detectedOwner ? formatPhoneNumber(detectedOwner) : undefined);
+      }
+    } catch (error) {
+      if (options?.backup || options?.key) throw error;
+      backupError = error instanceof Error ? error.message : String(error);
+    }
+
+    const results = resolveGroupLookup({
+      query,
+      currentGroups,
+      exitedJidRowIds,
+      history: searchGroupHistory(query),
+      rooms: getRooms(),
+      ignoredGroups: getIgnoredGroups(),
+      checkedBackupKind,
+    });
+
+    if (results.length === 0) {
+      if (backupError) {
+        console.log(
+          pc.yellow(
+            `\nNo group matching "${query}" found in saved wape history (past scans of your own and one-off backups, rooms, and ignored groups). The current backup could not be checked, so this does not rule out a group with that name in it.\n`,
+          ),
+        );
+        console.log(
+          pc.dim(
+            `Backup error: ${backupError}. Based on saved history only.\n`,
+          ),
+        );
+      } else {
+        const noMatchScope =
+          checkedBackupKind === "adhoc" && currentGroups !== undefined
+            ? "the checked one-off backup or wape history"
+            : "your current backup or wape history";
+        console.log(
+          pc.yellow(
+            `\nNo group matching "${query}" found in ${noMatchScope}. There is no such group among the groups you are in, have left, or have scanned before.\n`,
+          ),
+        );
+      }
+      return;
+    }
+
+    const limitNum = options?.limit ? parseInt(options.limit, 10) : undefined;
+    const shown =
+      limitNum && limitNum > 0 ? results.slice(0, limitNum) : results;
+
+    printGroupLookupResults({
+      results: shown,
+      query,
+      totalMatches: results.length,
+      backupError,
+      checkedBackupKind:
+        currentGroups !== undefined ? checkedBackupKind : undefined,
+      checkedBackupLabel,
+    });
+
+    if (shown.length < results.length) {
+      console.log(
+        pc.dim(
+          `Showing first ${shown.length} of ${results.length} matches. Use --limit <number> to see more.\n`,
+        ),
+      );
+    }
+  } catch (error) {
+    console.error(
+      pc.red(
+        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+    process.exit(1);
+  }
+}
+
+/**
  * Groups Handler & Command
  */
 async function handleCommunities(options?: {
@@ -3964,7 +4126,7 @@ async function handleCommunities(options?: {
 }
 
 async function handleGroups(
-  query?: string,
+  queryInput?: string | string[],
   options?: {
     backup?: string;
     key?: string;
@@ -3974,6 +4136,8 @@ async function handleGroups(
     history?: boolean;
   },
 ) {
+  const query = joinNameParts(queryInput) || undefined;
+
   if (options?.history) {
     handleOneoffGroupSearch(query, {
       limit: options?.limit,
@@ -4018,11 +4182,9 @@ async function handleGroups(
     }
 
     if (query && query.trim()) {
-      const qLower = query.trim().toLowerCase();
-      displayGroups = displayGroups.filter(
-        (g) =>
-          g.subject.toLowerCase().includes(qLower) ||
-          (g.communityName && g.communityName.toLowerCase().includes(qLower)),
+      const normalizedQuery = normalizeGroupSearchText(query);
+      displayGroups = displayGroups.filter((g) =>
+        matchesGroupSearchTokens([g.subject, g.communityName], normalizedQuery),
       );
       if (displayGroups.length === 0) {
         console.log(
@@ -4143,7 +4305,7 @@ const groupsCmd = program
   .description("List, rank, audit, or ignore WhatsApp group chats");
 
 groupsCmd
-  .command("list [query]", { isDefault: true })
+  .command("list [query...]", { isDefault: true })
   .description(
     "List active WhatsApp groups with optional member count ranking or provenance search",
   )
@@ -4174,6 +4336,24 @@ groupsCmd
     false,
   )
   .action(handleCommunities);
+
+groupsCmd
+  .command("lookup [query...]")
+  .alias("search")
+  .description(
+    "Look up groups by name or part of a name (case-insensitive, quotes not needed): still in, left, or no such group, with member counts",
+  )
+  .option(
+    "-b, --backup <path>",
+    "Path to WhatsApp backup file (.crypt15, .crypt14, .crypt12, or decrypted SQLite .db)",
+  )
+  .option("-k, --key <key>", "Decryption key for encrypted backups")
+  .option(
+    "--label <name>",
+    "Label for a one-off backup being checked, so still-in and left describe that backup's owner",
+  )
+  .option("-l, --limit <number>", "Limit number of matching results returned")
+  .action(handleGroupLookup);
 
 groupsCmd
   .command("audit [id]")
@@ -4236,6 +4416,23 @@ groupsCmd
   )
   .option("-k, --key <key>", "Decryption key for encrypted backups")
   .action(handleIgnored);
+
+program
+  .command("lookup [query...]")
+  .description(
+    "Look up groups by name or part of a name (case-insensitive, quotes not needed): still in, left, or no such group, with member counts (alias for 'wape groups lookup')",
+  )
+  .option(
+    "-b, --backup <path>",
+    "Path to WhatsApp backup file (.crypt15, .crypt14, .crypt12, or decrypted SQLite .db)",
+  )
+  .option("-k, --key <key>", "Decryption key for encrypted backups")
+  .option(
+    "--label <name>",
+    "Label for a one-off backup being checked, so still-in and left describe that backup's owner",
+  )
+  .option("-l, --limit <number>", "Limit number of matching results returned")
+  .action(handleGroupLookup);
 
 /**
  * Lists Handler & Command
@@ -5044,11 +5241,12 @@ configCmd.action(() => {
 });
 
 program
-  .command("find <room> <query>")
+  .command("find <room> <query...>")
   .description(
     "Case-insensitive search for groups matching <query> in both one-off scans and <room>",
   )
-  .action((roomId: string, query: string) => {
+  .action((roomId: string, queryParts: string[]) => {
+    const query = joinNameParts(queryParts);
     const room = getRoomById(roomId);
     if (!room) {
       console.error(
@@ -5059,10 +5257,10 @@ program
       process.exit(1);
     }
 
-    const needle = query.trim().toLowerCase();
+    const normalizedQuery = normalizeGroupSearchText(query);
     const oneoffMatches = searchOneoffGroups(query);
     const roomMatches = resolveRoomGroups(room, undefined).resolvedItems.filter(
-      (item) => item.subject.toLowerCase().includes(needle),
+      (item) => matchesGroupSearchTokens([item.subject], normalizedQuery),
     );
 
     if (oneoffMatches.length === 0 && roomMatches.length === 0) {

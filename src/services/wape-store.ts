@@ -226,6 +226,8 @@ function initWapeDbSchema(db: Database): void {
       jid TEXT NOT NULL,
       subject TEXT NOT NULL,
       community_name TEXT,
+      participant_count INTEGER,
+      participant_count_at INTEGER,
       UNIQUE(source_id, jid)
     );
 
@@ -293,6 +295,17 @@ function initWapeDbSchema(db: Database): void {
   }
   if (!savedLinksColNames.has("group_name")) {
     db.run(`ALTER TABLE saved_links ADD COLUMN group_name TEXT`);
+  }
+
+  const groupsCols = db.query(`PRAGMA table_info(groups)`).all() as {
+    name: string;
+  }[];
+  const groupsColNames = new Set(groupsCols.map((c) => c.name));
+  if (!groupsColNames.has("participant_count")) {
+    db.run(`ALTER TABLE groups ADD COLUMN participant_count INTEGER`);
+  }
+  if (!groupsColNames.has("participant_count_at")) {
+    db.run(`ALTER TABLE groups ADD COLUMN participant_count_at INTEGER`);
   }
 
   // Ensure default global lists exist
@@ -894,6 +907,24 @@ export interface RecordProvenanceGroupItem {
   subject: string;
   communityName: string | null;
   phones: string[];
+  participantCount?: number | null;
+}
+
+const GROUP_UPSERT_SQL = `INSERT INTO groups (source_id, jid, subject, community_name, participant_count, participant_count_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(source_id, jid) DO UPDATE SET subject = excluded.subject, community_name = excluded.community_name, participant_count = COALESCE(excluded.participant_count, groups.participant_count), participant_count_at = CASE WHEN excluded.participant_count IS NOT NULL THEN excluded.participant_count_at ELSE groups.participant_count_at END`;
+
+/**
+ * Normalizes a participant count coming from a backup or a sync peer to a
+ * non-negative integer, or null when the value is absent or not usable.
+ */
+export function sanitizeParticipantCount(
+  value: number | null | undefined,
+): number | null {
+  return value !== undefined &&
+    value !== null &&
+    Number.isFinite(value) &&
+    value >= 0
+    ? Math.trunc(value)
+    : null;
 }
 
 export function recordScanProvenance(options: {
@@ -914,9 +945,7 @@ export function recordScanProvenance(options: {
     const updateSourceStmt = db.prepare(
       `UPDATE sources SET scanned_at = ?, owner_phone = COALESCE(?, owner_phone) WHERE id = ?`,
     );
-    const insertGroupStmt = db.prepare(
-      `INSERT INTO groups (source_id, jid, subject, community_name) VALUES (?, ?, ?, ?) ON CONFLICT(source_id, jid) DO UPDATE SET subject = excluded.subject, community_name = excluded.community_name`,
-    );
+    const insertGroupStmt = db.prepare(GROUP_UPSERT_SQL);
 
     const existingSource = db
       .query(`SELECT id FROM sources WHERE type = ? AND label = ?`)
@@ -948,11 +977,14 @@ export function recordScanProvenance(options: {
     );
 
     for (const group of options.groups) {
+      const participantCount = sanitizeParticipantCount(group.participantCount);
       insertGroupStmt.run(
         sourceId,
         group.jid,
         group.subject,
         group.communityName ?? null,
+        participantCount,
+        participantCount !== null ? now : null,
       );
 
       for (const rawPhone of group.phones) {
@@ -993,6 +1025,7 @@ export interface BatchRoomScanProvenanceItem {
   subject: string;
   communityName: string | null;
   phones: string[];
+  participantCount?: number | null;
 }
 
 export interface BatchRoomScanResult {
@@ -1070,9 +1103,7 @@ export function syncRoomsBatchToStore(options: {
     );
     db.run("DELETE FROM temp_jm");
 
-    const insertGroupStmt = db.prepare(
-      "INSERT INTO groups (source_id, jid, subject, community_name) VALUES (?, ?, ?, ?) ON CONFLICT(source_id, jid) DO UPDATE SET subject = excluded.subject, community_name = excluded.community_name",
-    );
+    const insertGroupStmt = db.prepare(GROUP_UPSERT_SQL);
     const getGroupStmt = db.prepare(
       "SELECT id FROM groups WHERE source_id = ? AND jid = ?",
     );
@@ -1081,7 +1112,15 @@ export function syncRoomsBatchToStore(options: {
     );
 
     for (const g of options.provenanceGroups) {
-      insertGroupStmt.run(sourceId, g.jid, g.subject, g.communityName ?? null);
+      const participantCount = sanitizeParticipantCount(g.participantCount);
+      insertGroupStmt.run(
+        sourceId,
+        g.jid,
+        g.subject,
+        g.communityName ?? null,
+        participantCount,
+        participantCount !== null ? now : null,
+      );
       const gRow = getGroupStmt.get(sourceId, g.jid) as { id: number };
       insJidMap.run(g.jidRowId, gRow.id);
     }
@@ -1149,12 +1188,45 @@ export interface OneoffSearchResultItem {
   memberCount: number;
 }
 
+/**
+ * Normalizes text for group name matching: Unicode-aware lowercase with
+ * whitespace collapsed, so queries match regardless of the case the user
+ * typed or extra spaces between words. SQLite LIKE with COLLATE NOCASE only
+ * folds ASCII case, so name searches filter with this in JavaScript instead
+ * of in SQL.
+ */
+export function normalizeGroupSearchText(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Token matching for group names: every word in the typed query must appear
+ * somewhere in the combined name texts, in any order and not necessarily
+ * next to each other. A single word therefore behaves as a plain substring
+ * search, while remembering the first and last words of a long name is
+ * enough to surface it. Expects an already-normalized query.
+ */
+export function matchesGroupSearchTokens(
+  texts: (string | null | undefined)[],
+  normalizedQuery: string,
+): boolean {
+  if (!normalizedQuery) return true;
+  const combined = texts
+    .filter((t): t is string => Boolean(t))
+    .map((t) => normalizeGroupSearchText(t))
+    .join(" ");
+  return normalizedQuery
+    .split(" ")
+    .filter(Boolean)
+    .every((token) => combined.includes(token));
+}
+
 export function searchOneoffGroups(
   query?: string,
   options?: { limit?: number; rank?: boolean },
 ): OneoffSearchResultItem[] {
   const db = getWapeDb();
-  const cleanQuery = query?.trim() ?? "";
+  const cleanQuery = normalizeGroupSearchText(query ?? "");
 
   let sql = `
     SELECT 
@@ -1175,17 +1247,6 @@ export function searchOneoffGroups(
     WHERE s.type = 'oneoff'
   `;
 
-  const params: (string | number)[] = [];
-
-  if (cleanQuery) {
-    sql += ` AND (
-      g.subject LIKE ? COLLATE NOCASE
-      OR (g.community_name IS NOT NULL AND g.community_name LIKE ? COLLATE NOCASE)
-    )`;
-    const wildcard = `%${cleanQuery}%`;
-    params.push(wildcard, wildcard);
-  }
-
   sql += ` GROUP BY g.jid`;
 
   if (options?.rank) {
@@ -1194,10 +1255,7 @@ export function searchOneoffGroups(
     sql += ` ORDER BY scannedAt DESC, g.subject ASC`;
   }
 
-  if (options?.limit && options.limit > 0) {
-    sql += ` LIMIT ?`;
-    params.push(options.limit);
-  }
+  const params: (string | number)[] = [];
 
   interface RawRow {
     jid: string;
@@ -1210,7 +1268,7 @@ export function searchOneoffGroups(
   }
 
   const rows = db.query(sql).all(...params) as RawRow[];
-  return rows.map((r) => {
+  const mapped = rows.map((r) => {
     const labels = r.rawLabels
       ? r.rawLabels
           .split(",")
@@ -1227,6 +1285,240 @@ export function searchOneoffGroups(
       memberCount: Number(r.memberCount),
     };
   });
+
+  const filtered = cleanQuery
+    ? mapped.filter((r) =>
+        matchesGroupSearchTokens([r.subject, r.communityName], cleanQuery),
+      )
+    : mapped;
+
+  if (options?.limit && options.limit > 0) {
+    return filtered.slice(0, options.limit);
+  }
+  return filtered;
+}
+
+export interface GroupHistorySource {
+  type: string;
+  label: string;
+  ownerPhone: string | null;
+  scannedAt: number;
+  participantCount?: number | null;
+  participantCountAt?: number | null;
+  recordedContactCount?: number;
+}
+
+export interface GroupHistoryItem {
+  jid: string;
+  subject: string;
+  communityName: string | null;
+  lastScannedAt: number;
+  ownLastScannedAt: number | null;
+  otherLastScannedAt: number | null;
+  participantCount: number | null;
+  participantCountAt: number | null;
+  recordedContactCount: number;
+  sources: GroupHistorySource[];
+  hasOwnHistory: boolean;
+  hasOneoffHistory: boolean;
+}
+
+/**
+ * Searches every recorded scan (primary and one-off) for groups whose subject
+ * or parent community contains the query, aggregated by WhatsApp JID. Each
+ * source keeps its own participant count and scan date, so one-off
+ * collections are reported individually rather than only through the latest
+ * count overall. The top-level participant count is the total member count
+ * recorded at scan time, when a scan recorded one; older scans only have the
+ * distinct Nigerian contacts extracted from the group, which is reported
+ * separately.
+ */
+export function searchGroupHistory(query: string): GroupHistoryItem[] {
+  const db = getWapeDb();
+  const cleanQuery = normalizeGroupSearchText(query);
+  if (!cleanQuery) return [];
+
+  interface RawHistoryRow {
+    jid: string;
+    subject: string;
+    community_name: string | null;
+    participant_count: number | null;
+    participant_count_at: number | null;
+    source_type: string;
+    source_label: string;
+    owner_phone: string | null;
+    scanned_at: number;
+  }
+
+  const rows = db
+    .query(
+      `SELECT
+         g.jid,
+         g.subject,
+         g.community_name,
+         g.participant_count,
+         g.participant_count_at,
+         s.type AS source_type,
+         s.label AS source_label,
+         s.owner_phone,
+         s.scanned_at
+       FROM groups g
+       JOIN sources s ON s.id = g.source_id
+       ORDER BY s.scanned_at ASC, g.subject ASC`,
+    )
+    .all() as RawHistoryRow[];
+
+  const matchingRows = rows.filter((row) =>
+    matchesGroupSearchTokens([row.subject, row.community_name], cleanQuery),
+  );
+
+  if (matchingRows.length === 0) return [];
+
+  const byJid = new Map<
+    string,
+    GroupHistoryItem & { sourceKeys: Set<string> }
+  >();
+
+  for (const row of matchingRows) {
+    const key = row.jid.toLowerCase();
+    let item = byJid.get(key);
+    if (!item) {
+      item = {
+        jid: row.jid,
+        subject: row.subject,
+        communityName: row.community_name,
+        lastScannedAt: row.scanned_at,
+        ownLastScannedAt: null,
+        otherLastScannedAt: null,
+        participantCount: null,
+        participantCountAt: null,
+        recordedContactCount: 0,
+        sources: [],
+        hasOwnHistory: false,
+        hasOneoffHistory: false,
+        sourceKeys: new Set<string>(),
+      };
+      byJid.set(key, item);
+    }
+
+    item.jid = row.jid;
+    item.subject = row.subject;
+    if (row.community_name) item.communityName = row.community_name;
+    item.lastScannedAt = Math.max(item.lastScannedAt, row.scanned_at);
+
+    if (row.source_type === "oneoff") {
+      item.hasOneoffHistory = true;
+      item.otherLastScannedAt = Math.max(
+        item.otherLastScannedAt ?? 0,
+        row.scanned_at,
+      );
+    } else {
+      item.hasOwnHistory = true;
+      item.ownLastScannedAt = Math.max(
+        item.ownLastScannedAt ?? 0,
+        row.scanned_at,
+      );
+    }
+
+    if (row.participant_count !== null && row.participant_count !== undefined) {
+      const countedAt = row.participant_count_at ?? row.scanned_at;
+      if (
+        item.participantCountAt === null ||
+        countedAt > item.participantCountAt
+      ) {
+        item.participantCount = Number(row.participant_count);
+        item.participantCountAt = countedAt;
+      }
+    }
+
+    const sourceKey = `${row.source_type}\0${row.source_label}`;
+    const rowParticipantCount =
+      row.participant_count !== null && row.participant_count !== undefined
+        ? Number(row.participant_count)
+        : null;
+    const rowParticipantCountAt =
+      rowParticipantCount !== null
+        ? (row.participant_count_at ?? row.scanned_at)
+        : null;
+    if (!item.sourceKeys.has(sourceKey)) {
+      item.sourceKeys.add(sourceKey);
+      item.sources.push({
+        type: row.source_type,
+        label: row.source_label,
+        ownerPhone: row.owner_phone,
+        scannedAt: row.scanned_at,
+        participantCount: rowParticipantCount,
+        participantCountAt: rowParticipantCountAt,
+        recordedContactCount: 0,
+      });
+    } else {
+      const existing = item.sources.find(
+        (s) => s.type === row.source_type && s.label === row.source_label,
+      );
+      if (existing) {
+        existing.scannedAt = Math.max(existing.scannedAt, row.scanned_at);
+        if (row.owner_phone) existing.ownerPhone = row.owner_phone;
+        if (
+          rowParticipantCount !== null &&
+          (existing.participantCountAt === null ||
+            existing.participantCountAt === undefined ||
+            (rowParticipantCountAt ?? 0) >= existing.participantCountAt)
+        ) {
+          existing.participantCount = rowParticipantCount;
+          existing.participantCountAt = rowParticipantCountAt;
+        }
+      }
+    }
+  }
+
+  const jidKeys = Array.from(byJid.keys());
+  const placeholders = jidKeys.map(() => "?").join(",");
+  const contactRows = db
+    .query(
+      `SELECT LOWER(g.jid) AS jid, COUNT(DISTINCT cgs.contact_id) AS cnt
+       FROM contact_group_sources cgs
+       JOIN groups g ON g.id = cgs.group_id
+       WHERE LOWER(g.jid) IN (${placeholders})
+       GROUP BY LOWER(g.jid)`,
+    )
+    .all(...jidKeys) as { jid: string; cnt: number }[];
+  for (const row of contactRows) {
+    const item = byJid.get(row.jid.toLowerCase());
+    if (item) item.recordedContactCount = Number(row.cnt);
+  }
+
+  const sourceContactRows = db
+    .query(
+      `SELECT LOWER(g.jid) AS jid, s.type AS source_type, s.label AS source_label, COUNT(DISTINCT cgs.contact_id) AS cnt
+       FROM contact_group_sources cgs
+       JOIN groups g ON g.id = cgs.group_id
+       JOIN sources s ON s.id = g.source_id
+       WHERE LOWER(g.jid) IN (${placeholders})
+       GROUP BY LOWER(g.jid), s.type, s.label`,
+    )
+    .all(...jidKeys) as {
+    jid: string;
+    source_type: string;
+    source_label: string;
+    cnt: number;
+  }[];
+  for (const row of sourceContactRows) {
+    const item = byJid.get(row.jid.toLowerCase());
+    const source = item?.sources.find(
+      (s) => s.type === row.source_type && s.label === row.source_label,
+    );
+    if (source) source.recordedContactCount = Number(row.cnt);
+  }
+
+  return Array.from(byJid.values())
+    .map(({ sourceKeys: _sourceKeys, ...item }) => item)
+    .sort(
+      (a, b) =>
+        b.lastScannedAt - a.lastScannedAt ||
+        a.subject.localeCompare(b.subject, undefined, {
+          sensitivity: "base",
+        }),
+    );
 }
 
 export function getContactProvenance(phone: string): ContactProvenance | null {
