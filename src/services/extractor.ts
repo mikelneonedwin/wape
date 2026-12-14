@@ -80,7 +80,10 @@ export async function fetchCommunities(
     }));
 }
 
-export async function fetchAllGroups(db: AppDatabase): Promise<GroupSummary[]> {
+export async function fetchAllGroups(
+  db: AppDatabase,
+  options?: { includeZeroParticipants?: boolean },
+): Promise<GroupSummary[]> {
   // 1. Query group chats and JIDs directly without scanning/joining all participant rows
   const groupRows = db.$client
     .query<
@@ -295,7 +298,11 @@ export async function fetchAllGroups(db: AppDatabase): Promise<GroupSummary[]> {
 
   for (const g of groupRows) {
     const participantCount = groupParticipantsMap.get(g.jidRowId)?.length ?? 0;
-    if (g.jidRowId === null || !g.subject || participantCount <= 0) {
+    if (
+      g.jidRowId === null ||
+      !g.subject ||
+      (participantCount <= 0 && !options?.includeZeroParticipants)
+    ) {
       continue;
     }
 

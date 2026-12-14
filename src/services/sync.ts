@@ -17,6 +17,7 @@ import {
   getWapeDir,
   getWapeListsDir,
   normalizeListName,
+  sanitizeParticipantCount,
   saveAppConfig,
   type AppConfig,
 } from "./wape-store";
@@ -56,6 +57,8 @@ export interface SyncGroupRecord {
   jid: string;
   subject: string;
   communityName: string | null;
+  participantCount?: number | null;
+  participantCountAt?: number | null;
 }
 
 export interface SyncContactGroupSourceRecord {
@@ -363,7 +366,7 @@ export function createSyncSnapshot(): SyncSnapshot {
 
   const groups = db
     .query(
-      `SELECT s.type AS source_type, s.label AS source_label, g.jid, g.subject, g.community_name
+      `SELECT s.type AS source_type, s.label AS source_label, g.jid, g.subject, g.community_name, g.participant_count, g.participant_count_at
        FROM groups g
        JOIN sources s ON s.id = g.source_id
        ORDER BY s.type ASC, s.label ASC, g.jid ASC`,
@@ -374,6 +377,8 @@ export function createSyncSnapshot(): SyncSnapshot {
     jid: string;
     subject: string;
     community_name: string | null;
+    participant_count: number | null;
+    participant_count_at: number | null;
   }[];
 
   const contactGroupSources = db
@@ -480,6 +485,8 @@ export function createSyncSnapshot(): SyncSnapshot {
         jid: row.jid,
         subject: row.subject,
         communityName: row.community_name,
+        participantCount: row.participant_count,
+        participantCountAt: row.participant_count_at,
       })),
       contactGroupSources: contactGroupSources.map((row) => ({
         phone: row.phone,
@@ -825,7 +832,7 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
 
     const groupRows = db
       .query(
-        `SELECT g.id, g.source_id, g.jid, g.subject, g.community_name, s.type, s.label
+        `SELECT g.id, g.source_id, g.jid, g.subject, g.community_name, g.participant_count, g.participant_count_at, s.type, s.label
          FROM groups g
          JOIN sources s ON s.id = g.source_id`,
       )
@@ -835,18 +842,28 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
       jid: string;
       subject: string;
       community_name: string | null;
+      participant_count: number | null;
+      participant_count_at: number | null;
       type: string;
       label: string;
     }[];
     const groupState = new Map<
       string,
-      { id: number; subject: string; communityName: string | null }
+      {
+        id: number;
+        subject: string;
+        communityName: string | null;
+        participantCount: number | null;
+        participantCountAt: number | null;
+      }
     >();
     for (const row of groupRows) {
       groupState.set(groupKey(row.source_id, row.jid), {
         id: row.id,
         subject: row.subject,
         communityName: row.community_name,
+        participantCount: row.participant_count,
+        participantCountAt: row.participant_count_at,
       });
     }
 
@@ -869,15 +886,39 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
       );
       const existing = groupState.get(key);
 
+      const incomingParticipantCount = sanitizeParticipantCount(
+        item.participantCount,
+      );
+      const incomingParticipantCountAt =
+        item.participantCountAt !== undefined &&
+        item.participantCountAt !== null &&
+        Number.isFinite(item.participantCountAt) &&
+        item.participantCountAt > 0
+          ? Math.trunc(item.participantCountAt)
+          : null;
+
       if (!existing) {
         db.run(
-          `INSERT INTO groups (source_id, jid, subject, community_name) VALUES (?, ?, ?, ?)`,
-          [source.id, jid, subject, communityName],
+          `INSERT INTO groups (source_id, jid, subject, community_name, participant_count, participant_count_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            source.id,
+            jid,
+            subject,
+            communityName,
+            incomingParticipantCount,
+            incomingParticipantCountAt,
+          ],
         );
         const row = db.query(`SELECT last_insert_rowid() AS id`).get() as {
           id: number;
         };
-        groupState.set(key, { id: row.id, subject, communityName });
+        groupState.set(key, {
+          id: row.id,
+          subject,
+          communityName,
+          participantCount: incomingParticipantCount,
+          participantCountAt: incomingParticipantCountAt,
+        });
         received.groups++;
         continue;
       }
@@ -885,16 +926,43 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
       const nextSubject =
         mergeNullableText(subject, existing.subject) ?? subject;
       const nextCommunityName = communityName;
+
+      let nextParticipantCount = existing.participantCount;
+      let nextParticipantCountAt = existing.participantCountAt;
+      if (incomingParticipantCount !== null) {
+        const incomingAt = incomingParticipantCountAt ?? 0;
+        const existingAt = existing.participantCountAt ?? 0;
+        if (
+          existing.participantCount === null ||
+          incomingAt > existingAt ||
+          (incomingAt === existingAt &&
+            incomingParticipantCount > existing.participantCount)
+        ) {
+          nextParticipantCount = incomingParticipantCount;
+          nextParticipantCountAt = incomingParticipantCountAt;
+        }
+      }
+
       if (
         nextSubject !== existing.subject ||
-        nextCommunityName !== existing.communityName
+        nextCommunityName !== existing.communityName ||
+        nextParticipantCount !== existing.participantCount ||
+        nextParticipantCountAt !== existing.participantCountAt
       ) {
         db.run(
-          `UPDATE groups SET subject = ?, community_name = ? WHERE id = ?`,
-          [nextSubject, nextCommunityName, existing.id],
+          `UPDATE groups SET subject = ?, community_name = ?, participant_count = ?, participant_count_at = ? WHERE id = ?`,
+          [
+            nextSubject,
+            nextCommunityName,
+            nextParticipantCount,
+            nextParticipantCountAt,
+            existing.id,
+          ],
         );
         existing.subject = nextSubject;
         existing.communityName = nextCommunityName;
+        existing.participantCount = nextParticipantCount;
+        existing.participantCountAt = nextParticipantCountAt;
         received.groups++;
       }
     }
