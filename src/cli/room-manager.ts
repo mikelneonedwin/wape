@@ -193,41 +193,38 @@ export function formatExtractedLinkWithSource(
   return `${link}  ${pc.dim("[Direct Chat • No Room]")}`;
 }
 
-export function printContactSourceReport(
+export function formatContactSourceReport(
   provenance: NonNullable<
     ReturnType<typeof import("../services/wape-store").getContactProvenance>
   >,
   normalizedPhone: string,
   options?: { roomId?: string },
-): void {
+): string {
   const roomFilter = options?.roomId?.trim().toLowerCase();
   if (roomFilter) {
     const roomGroups = provenance.groups.filter((g) =>
       g.rooms?.some((r) => r.toLowerCase() === roomFilter),
     );
     if (roomGroups.length === 0) {
-      return;
+      return "";
     }
 
-    console.log(pc.cyan("\n" + "=".repeat(66)));
-    console.log(
+    const lines = [
+      pc.cyan("\n" + "=".repeat(66)),
       pc.bold(
         pc.cyan(
           `📱 CONTACT SOURCE REPORT: ${formatPhoneNumber(normalizedPhone)} (${normalizedPhone})`,
         ),
       ),
-    );
-    console.log("=".repeat(66));
-    console.log(
+      "=".repeat(66),
       pc.bold(pc.underline(`\nIDENTIFIED GROUPS (Room: ${roomFilter}):`)),
-    );
-    roomGroups.forEach((g, gIdx) => {
-      console.log(
-        `  ${pc.bold(`${gIdx + 1}.`)} ${formatProvenanceGroupItem(g)}`,
-      );
-    });
-    console.log("");
-    return;
+      ...roomGroups.map(
+        (g, gIdx) =>
+          `  ${pc.bold(`${gIdx + 1}.`)} ${formatProvenanceGroupItem(g)}`,
+      ),
+      "",
+    ];
+    return lines.join("\n");
   }
 
   if (
@@ -235,40 +232,35 @@ export function printContactSourceReport(
     provenance.rooms.length === 0 &&
     provenance.lists.length === 0
   ) {
-    console.log(
-      pc.yellow(
-        `\nNo provenance records found for contact: ${formatPhoneNumber(normalizedPhone)} (${normalizedPhone})\n`,
-      ),
+    return pc.yellow(
+      `\nNo provenance records found for contact: ${formatPhoneNumber(normalizedPhone)} (${normalizedPhone})\n`,
     );
-    return;
   }
 
-  console.log(pc.cyan("\n" + "=".repeat(66)));
-  console.log(
+  const lines = [
+    pc.cyan("\n" + "=".repeat(66)),
     pc.bold(
       pc.cyan(
         `📱 CONTACT SOURCE REPORT: ${formatPhoneNumber(normalizedPhone)} (${normalizedPhone})`,
       ),
     ),
-  );
-  console.log("=".repeat(66));
-  console.log(
+    "=".repeat(66),
     `${pc.bold("Total Groups Identified In:")} ${pc.magenta(provenance.totalGroupsCount.toString())}`,
-  );
+  ];
 
   if (provenance.groups.length > 0) {
-    console.log(pc.bold(pc.underline("\nIDENTIFIED GROUPS:")));
+    lines.push(pc.bold(pc.underline("\nIDENTIFIED GROUPS:")));
     provenance.groups.forEach((g, gIdx) => {
-      console.log(
+      lines.push(
         `  ${pc.bold(`${gIdx + 1}.`)} ${formatProvenanceGroupItem(g)}`,
       );
     });
   }
 
-  console.log(pc.bold(pc.underline("\nROOMS:")));
+  lines.push(pc.bold(pc.underline("\nROOMS:")));
   if (provenance.rooms.length > 0) {
     provenance.rooms.forEach((r) => {
-      console.log(`  • ${pc.green(r)}`);
+      lines.push(`  • ${pc.green(r)}`);
       const matchingGroups = provenance.groups.filter((g) =>
         g.rooms?.includes(r),
       );
@@ -277,23 +269,41 @@ export function printContactSourceReport(
           const comm = g.communityName
             ? `${pc.cyan(`[🏛️ ${g.communityName}]`)} `
             : "";
-          console.log(`    • ${comm}${g.subject}`);
+          lines.push(`    • ${comm}${g.subject}`);
         });
       } else {
-        console.log(`    • ${pc.dim("(Present via list only)")}`);
+        lines.push(`    • ${pc.dim("(Present via list only)")}`);
       }
     });
   } else {
-    console.log(pc.dim("  (None)"));
+    lines.push(pc.dim("  (None)"));
   }
 
   if (provenance.lists.length > 0) {
-    console.log(pc.bold(pc.underline("\nPRESENT IN LISTS:")));
+    lines.push(pc.bold(pc.underline("\nPRESENT IN LISTS:")));
     provenance.lists.forEach((l) => {
-      console.log(`  • ${pc.green(l)}`);
+      lines.push(`  • ${pc.green(l)}`);
     });
   }
-  console.log("\n" + "=".repeat(66) + "\n");
+  lines.push("\n" + "=".repeat(66) + "\n");
+  return lines.join("\n");
+}
+
+export function printContactSourceReport(
+  provenance: NonNullable<
+    ReturnType<typeof import("../services/wape-store").getContactProvenance>
+  >,
+  normalizedPhone: string,
+  options?: { roomId?: string },
+): void {
+  const report = formatContactSourceReport(
+    provenance,
+    normalizedPhone,
+    options,
+  );
+  if (report) {
+    console.log(report);
+  }
 }
 
 export function formatGroupLabel(group: {

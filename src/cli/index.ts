@@ -68,7 +68,13 @@ import {
   printIgnoredGroups,
   unignoreGroupsInteractive,
 } from "./ignore-manager";
-import { input, searchCheckbox, select } from "./prompt";
+import {
+  input,
+  interactiveInputAvailable,
+  searchCheckbox,
+  select,
+  sourcePicker,
+} from "./prompt";
 
 import {
   clearListContacts,
@@ -2565,6 +2571,88 @@ interface ExecuteCompareOptions {
   title?: string;
   source?: boolean;
   all?: boolean;
+  interactive?: boolean;
+}
+
+function renderContactSourceDetail(
+  normalized: string,
+  options?: { roomId?: string },
+): string {
+  const provenance = getContactProvenance(normalized);
+  const roomFilter = options?.roomId?.trim().toLowerCase();
+  if (!provenance) {
+    return pc.yellow(
+      `No provenance records found for contact: ${formatPhoneNumber(normalized)} (${normalized})`,
+    );
+  }
+
+  const groups = roomFilter
+    ? provenance.groups.filter((g) =>
+        g.rooms?.some((r) => r.toLowerCase() === roomFilter),
+      )
+    : provenance.groups;
+  const rooms = roomFilter
+    ? provenance.rooms.filter((r) => r.toLowerCase() === roomFilter)
+    : provenance.rooms;
+
+  if (
+    groups.length === 0 &&
+    rooms.length === 0 &&
+    provenance.lists.length === 0
+  ) {
+    return pc.yellow(
+      `No provenance records found for contact: ${formatPhoneNumber(normalized)} (${normalized})`,
+    );
+  }
+
+  const lines = [
+    pc.bold(pc.cyan(`📱 ${formatPhoneNumber(normalized)} (${normalized})`)),
+    pc.dim(`Groups identified in: ${provenance.totalGroupsCount}`),
+  ];
+
+  if (groups.length > 0) {
+    lines.push("", pc.bold(pc.underline("IDENTIFIED GROUPS:")));
+    groups.forEach((g, gIdx) => {
+      lines.push(
+        `  ${pc.bold(`${gIdx + 1}.`)} ${formatProvenanceGroupItem(g)}`,
+      );
+    });
+  }
+
+  if (rooms.length > 0) {
+    lines.push("", `${pc.bold("ROOMS:")} ${pc.green(rooms.join(", "))}`);
+  }
+  if (provenance.lists.length > 0) {
+    lines.push(`${pc.bold("LISTS:")} ${pc.green(provenance.lists.join(", "))}`);
+  }
+
+  return lines.join("\n");
+}
+
+async function browseContactSourcesInteractively(
+  contacts: string[],
+  options?: { message?: string; roomId?: string },
+): Promise<void> {
+  if (contacts.length === 0) return;
+  if (!interactiveInputAvailable()) {
+    console.log(
+      pc.dim("\n(Interactive mode unavailable: no terminal detected)\n"),
+    );
+    return;
+  }
+  const details = new Map<string, string>();
+  for (const contact of contacts) {
+    details.set(contact, renderContactSourceDetail(contact, options));
+  }
+  await sourcePicker({
+    message: options?.message ?? "Browse contact sources",
+    pageSize: 12,
+    items: contacts.map((contact) => ({
+      name: formatPhoneNumber(contact),
+      value: contact,
+    })),
+    renderDetail: (item) => details.get(item.value) ?? "",
+  });
 }
 
 async function executeCompare({
@@ -2572,6 +2660,7 @@ async function executeCompare({
   title = "Common Contacts Intersection Analysis",
   source,
   all,
+  interactive,
 }: ExecuteCompareOptions) {
   const filePaths = targets.map((t) => t.filePath);
   const diff = getComparisonDiff(filePaths);
@@ -2606,12 +2695,14 @@ async function executeCompare({
     });
   };
 
-  for (const contact of all ? diff.currentCommon : diff.newContacts) {
+  const displayedContacts = all ? diff.currentCommon : diff.newContacts;
+
+  for (const contact of displayedContacts) {
     const isNew = newSet.has(contact);
     const badge = isNew ? `  ${pc.bold(pc.green("[NEW]"))}` : "";
     console.log(`${formatPhoneNumber(contact)}${badge}`);
 
-    if (source) {
+    if (source && !interactive) {
       const provenance = getContactProvenance(contact);
 
       if (targetRooms.length > 0) {
@@ -2675,6 +2766,12 @@ async function executeCompare({
 
   // Automatically record / update the comparison record for future runs
   saveNotedComparison(filePaths, diff.currentCommon);
+
+  if (interactive) {
+    await browseContactSourcesInteractively(displayedContacts, {
+      message: "Browse sources for common contacts",
+    });
+  }
 }
 
 async function executeBundle(
@@ -2816,14 +2913,15 @@ roomCmd
     "-s, --source",
     "Display identified sources alongside each common contact",
   )
+  .option("--all", "Show all common contacts, not just new ones")
   .option(
-    "--all",
-    "Show all common contacts, not just new ones (sources are hidden)",
+    "-i, --interactive",
+    "Browse contact sources interactively with arrow keys instead of printing them all",
   )
   .action(
     async (
       roomIds?: string[],
-      options?: { source?: boolean; all?: boolean },
+      options?: { source?: boolean; all?: boolean; interactive?: boolean },
     ) => {
       try {
         const allRooms = getRooms();
@@ -2885,7 +2983,8 @@ roomCmd
           targets: resolvedTargets,
           title: "Rooms Common Contacts Intersection Analysis",
           all: options?.all ?? false,
-          source: options?.all ? false : (options?.source ?? true),
+          source: options?.source ?? !options?.all,
+          interactive: options?.interactive,
         });
       } catch (error) {
         console.error(
@@ -2994,52 +3093,62 @@ program
     "-s, --source",
     "Display identified sources alongside each common contact",
   )
-  .action(async (targets?: string[], options?: { source?: boolean }) => {
-    try {
-      let resolvedTargets: {
-        label: string;
-        filePath: string;
-        room?: Room | null;
-      }[] = [];
+  .option(
+    "-i, --interactive",
+    "Browse contact sources interactively with arrow keys instead of printing them all",
+  )
+  .action(
+    async (
+      targets?: string[],
+      options?: { source?: boolean; interactive?: boolean },
+    ) => {
+      try {
+        let resolvedTargets: {
+          label: string;
+          filePath: string;
+          room?: Room | null;
+        }[] = [];
 
-      if (!targets || targets.length === 0) {
-        const cfg = getAppConfig();
-        if (cfg.defaultCompareRooms && cfg.defaultCompareRooms.length >= 2) {
-          resolvedTargets = cfg.defaultCompareRooms.map((t) =>
-            resolveTargetToList(t),
+        if (!targets || targets.length === 0) {
+          const cfg = getAppConfig();
+          if (cfg.defaultCompareRooms && cfg.defaultCompareRooms.length >= 2) {
+            resolvedTargets = cfg.defaultCompareRooms.map((t) =>
+              resolveTargetToList(t),
+            );
+          } else {
+            resolvedTargets = [
+              { label: "Main List", filePath: "main" },
+              { label: "Lock List", filePath: "lock" },
+            ];
+          }
+        } else if (targets.length === 1) {
+          console.error(
+            pc.red(
+              `\n❌ Error: Please provide at least two targets to compare.\n`,
+            ),
           );
+          process.exit(1);
         } else {
-          resolvedTargets = [
-            { label: "Main List", filePath: "main" },
-            { label: "Lock List", filePath: "lock" },
-          ];
+          resolvedTargets = targets.map((t) => resolveTargetToList(t));
         }
-      } else if (targets.length === 1) {
+
+        await executeCompare({
+          targets: resolvedTargets,
+          title: "Common Contacts Intersection Analysis",
+          source: options?.source,
+          all: true,
+          interactive: options?.interactive,
+        });
+      } catch (error) {
         console.error(
           pc.red(
-            `\n❌ Error: Please provide at least two targets to compare.\n`,
+            `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
           ),
         );
         process.exit(1);
-      } else {
-        resolvedTargets = targets.map((t) => resolveTargetToList(t));
       }
-
-      await executeCompare({
-        targets: resolvedTargets,
-        title: "Common Contacts Intersection Analysis",
-        source: options?.source,
-        all: true,
-      });
-    } catch (error) {
-      console.error(
-        pc.red(
-          `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      );
-      process.exit(1);
-    }
-  });
+    },
+  );
 
 /**
  * Bundle Command
@@ -4779,6 +4888,10 @@ const sourceCmd = program
     "Read contacts from the last ad-hoc scan saved by 'wape scan --adhoc --stdout'",
   )
   .option("-c, --copy", "Copy the matched contacts to the clipboard")
+  .option(
+    "-i, --interactive",
+    "Browse contact sources interactively with arrow keys instead of printing them all",
+  )
   .action(
     async (
       numbers?: string[],
@@ -4787,6 +4900,7 @@ const sourceCmd = program
         room?: string;
         copy?: boolean;
         adhoc?: boolean;
+        interactive?: boolean;
       },
     ) => {
       let inputs = numbers ? [...numbers] : [];
@@ -4855,6 +4969,9 @@ const sourceCmd = program
       const groupQuery = options?.group?.trim().toLowerCase() ?? "";
       const roomFilter = options?.room?.trim().toLowerCase() ?? "";
       const matchedContacts: string[] = [];
+      const browsableContacts: string[] = [];
+      const useInteractive =
+        Boolean(options?.interactive) && interactiveInputAvailable();
 
       for (let i = 0; i < validEntries.length; i++) {
         const entry = validEntries[i]!;
@@ -4863,11 +4980,15 @@ const sourceCmd = program
 
         if (!provenance) {
           if (!groupQuery && !roomFilter) {
-            console.log(
-              pc.yellow(
-                `\nNo provenance records found for contact: ${formatPhoneNumber(normalized)} (${normalized})\n`,
-              ),
-            );
+            if (useInteractive) {
+              browsableContacts.push(normalized);
+            } else {
+              console.log(
+                pc.yellow(
+                  `\nNo provenance records found for contact: ${formatPhoneNumber(normalized)} (${normalized})\n`,
+                ),
+              );
+            }
           }
           continue;
         }
@@ -4892,11 +5013,15 @@ const sourceCmd = program
         }
 
         matchedContacts.push(normalized);
-        printContactSourceReport(
-          provenance,
-          normalized,
-          roomFilter ? { roomId: roomFilter } : undefined,
-        );
+        if (useInteractive) {
+          browsableContacts.push(normalized);
+        } else {
+          printContactSourceReport(
+            provenance,
+            normalized,
+            roomFilter ? { roomId: roomFilter } : undefined,
+          );
+        }
       }
 
       if ((groupQuery || roomFilter) && matchedContacts.length === 0) {
@@ -4907,6 +5032,13 @@ const sourceCmd = program
         console.log(
           pc.yellow(`\nNo contacts found with ${filters.join(" and ")}.\n`),
         );
+      }
+
+      if (useInteractive) {
+        await browseContactSourcesInteractively(browsableContacts, {
+          message: "Browse contact sources",
+          roomId: roomFilter || undefined,
+        });
       }
 
       if (options?.copy && matchedContacts.length > 0) {

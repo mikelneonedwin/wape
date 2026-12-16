@@ -120,6 +120,9 @@ wape compare contacts.vcf my-room
 # Optional source tracing: inspect where common contacts originated
 wape compare roomA roomB --source
 wape compare roomA roomB -s
+
+# Interactive source browsing: arrow through contacts and view only the focused contact's source
+wape compare roomA roomB -i
 ```
 
 ### 4. Contact Statistics & Unions (`wape stats`)
@@ -156,6 +159,10 @@ wape source 08012345678 08098765432
 
 # Pipe numbers from a list or terminal command
 cat leads.txt | wape source
+
+# Interactive browsing: arrow through the contacts and view only the focused contact's source
+wape source -i 08012345678 08098765432
+cat leads.txt | xargs wape source -i
 ```
 
 ### 6. Sync Devices (`wape sync`)
