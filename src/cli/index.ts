@@ -8,8 +8,6 @@ import { getDatabase } from "../db";
 import { ensureDecryptedDatabase } from "../services/decryptor";
 import { copyToClipboard } from "../services/clipboard";
 import {
-  auditExitableGroups,
-  auditGroupDemographics,
   detectWhatsAppOwnerIdentity,
   extractNigerianNumbersWithGroupMapping,
   extractWhatsAppGroupLinks,
@@ -54,10 +52,8 @@ import {
   formatExtractedLinkGroups,
   joinLinesInChunks,
   printContactSourceReport,
-  printExitableAudit,
   printGroupLookupResults,
   printGroups,
-  printRoomAudit,
   printRoomDetail,
   printRoomGroups,
   printRoomRank,
@@ -65,8 +61,9 @@ import {
   removeGroupsFromRoomInteractive,
   ROOM_RANK_SORT_FIELDS,
 } from "./room-manager";
+import { runRankPhoneLocator } from "./phone-locator";
+import { resolveAdbDevice } from "../services/phone-device";
 import {
-  ignoreAuditItemsInteractive,
   ignoreGroupsInteractive,
   printIgnoredGroups,
   unignoreGroupsInteractive,
@@ -2049,6 +2046,22 @@ roomCmd
     "Path to WhatsApp backup file (.crypt15, .crypt14, .crypt12, or decrypted SQLite .db)",
   )
   .option("-k, --key <key>", "Decryption key for encrypted backups")
+  .option(
+    "--locate",
+    "Interactively check ranked groups and sweep the connected phone (adb) once, highlighting each checked group as it appears on screen",
+  )
+  .option(
+    "--no-locate",
+    "Only print the rank table, without the interactive phone picker",
+  )
+  .option(
+    "--serial <serial>",
+    "Android device serial to scroll when more than one device is connected",
+  )
+  .option(
+    "--relocate",
+    "After each sweep, return to the picker to check more groups instead of exiting. Groups already picked in this run are disabled in later pickers",
+  )
   .action(
     async (
       id?: string,
@@ -2058,6 +2071,9 @@ roomCmd
         sortOrder?: string;
         backup?: string;
         key?: string;
+        locate?: boolean;
+        serial?: string;
+        relocate?: boolean;
       },
     ) => {
       try {
@@ -2143,6 +2159,40 @@ roomCmd
         );
         const ranks = await rankRoomGroups(db, roomGroups, days);
         printRoomRank(room, ranks, days, { sortBy, sortOrder });
+
+        const locateRequested =
+          options?.locate === true || options?.relocate === true;
+        const locateDisabled = options?.locate === false;
+        const interactiveTerminal =
+          Boolean(process.stdout.isTTY) && Boolean(process.stdin.isTTY);
+        const wanted = !locateDisabled && ranks.length > 0 && locateRequested;
+
+        if (wanted) {
+          if (!interactiveTerminal) {
+            console.error(
+              pc.red(
+                "\n❌ Error: --locate or --relocate needs an interactive terminal so you can pick groups.\n",
+              ),
+            );
+            process.exit(1);
+          }
+
+          const { driver, serial } = await resolveAdbDevice({
+            serial: options?.serial,
+          });
+          console.log(
+            pc.dim(
+              `Phone locating on device ${serial}. Keep WhatsApp open on the Chats tab while wape scrolls.`,
+            ),
+          );
+          await runRankPhoneLocator({
+            room,
+            ranks,
+            days,
+            driver,
+            relocate: options?.relocate ?? false,
+          });
+        }
       } catch (error) {
         console.error(
           pc.red(
@@ -2153,163 +2203,6 @@ roomCmd
       }
     },
   );
-
-async function executeRoomAudit(
-  id?: string,
-  options?: {
-    threshold?: string;
-    backup?: string;
-    key?: string;
-    all?: boolean;
-    interactiveIgnore?: boolean;
-  },
-) {
-  try {
-    const rooms = getRooms();
-    if (rooms.length === 0) {
-      console.log(
-        pc.yellow(
-          "\nNo rooms found. Use 'wape rooms new <id>' to create one.\n",
-        ),
-      );
-      return;
-    }
-
-    let room: Room | null = null;
-    if (id) {
-      room = getRoomById(id);
-      if (!room) {
-        console.error(
-          pc.red(
-            `\n❌ Error: Room '${id}' not found. Use 'wape rooms list' to see all rooms.\n`,
-          ),
-        );
-        process.exit(1);
-      }
-    } else {
-      const pickedRoomId = await select<string>({
-        message: "Select room to audit:",
-        choices: rooms.map((r) => {
-          const count = (r.groupIds ?? r.groupJidRowIds ?? []).length;
-          return {
-            name: `${r.id} ${pc.dim(`(${count} groups)`)}`,
-            value: r.id,
-          };
-        }),
-      });
-      room = getRoomById(pickedRoomId);
-    }
-
-    if (!room) return;
-
-    const threshold = parseFloat(options?.threshold ?? "50") || 50;
-    const { db, groups } = await loadDbAndGroups(options?.backup, options?.key);
-
-    const resolved = resolveRoomGroups(room, groups);
-    const activeCandidates = resolved.resolvedItems.filter(
-      (
-        item,
-      ): item is typeof item & {
-        resolvedJidRowId: number;
-      } => !item.isMissing && item.resolvedJidRowId !== null,
-    );
-
-    const exitedJids = getExitedGroupJids(
-      db,
-      activeCandidates.map((c) => c.resolvedJidRowId),
-    );
-
-    const activeGroups = activeCandidates
-      .filter((item) => !exitedJids.has(item.resolvedJidRowId))
-      .map((item) => ({
-        jidRowId: item.resolvedJidRowId,
-        subject: item.subject,
-        communityName: item.communityName,
-        isCommunityRoot: item.isCommunityRoot,
-        isAnnouncement: item.isAnnouncement,
-        isSubgroup: item.isSubgroup,
-        isStandalone: item.isStandalone,
-      }));
-
-    const missingItems = resolved.resolvedItems.filter(
-      (item) => item.isMissing,
-    );
-    const demographics = await auditGroupDemographics(
-      db,
-      activeGroups,
-      threshold,
-      { filterExited: false },
-    );
-
-    printRoomAudit(
-      room,
-      demographics,
-      missingItems,
-      threshold,
-      options?.all ?? false,
-      exitedJids.size,
-    );
-
-    if (options?.interactiveIgnore) {
-      const flagged = demographics.filter((d) => d.isFlagged);
-      if (flagged.length > 0) {
-        const groupsByJidRowId = new Map(groups.map((g) => [g.jidRowId, g]));
-        const itemsToIgnore = flagged
-          .map((d) => {
-            const live = groupsByJidRowId.get(d.groupJidRowId);
-            if (!live) return null;
-            return {
-              jidString: live.jidString,
-              subject: d.subject,
-              communityName: d.communityName,
-              participantCount: d.totalMembers,
-              isCommunityRoot: live.isCommunityRoot,
-              isAnnouncement: live.isAnnouncement,
-              isSubgroup: live.isSubgroup,
-              isStandalone: live.isStandalone,
-            };
-          })
-          .filter((item): item is NonNullable<typeof item> => item !== null);
-
-        await ignoreAuditItemsInteractive(itemsToIgnore);
-      }
-    }
-  } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
-    process.exit(1);
-  }
-}
-
-roomCmd
-  .command("audit [id]", { hidden: true })
-  .description(
-    "Audit WhatsApp groups in a room for non-Nigerian demographic majority (>50%)",
-  )
-  .option(
-    "-t, --threshold <percent>",
-    "Non-Nigerian percentage threshold (default: 50)",
-    "50",
-  )
-  .option(
-    "-i, --interactive-ignore",
-    "Interactively select flagged groups from the audit output to ignore from future audits",
-    false,
-  )
-  .option(
-    "-a, --all",
-    "Show all groups in the room, including non-flagged ones",
-    false,
-  )
-  .option(
-    "-b, --backup <path>",
-    "Path to WhatsApp backup file (.crypt15, .crypt14, .crypt12, or decrypted SQLite .db)",
-  )
-  .option("-k, --key <key>", "Decryption key for encrypted backups")
-  .action(executeRoomAudit);
 
 roomCmd
   .command("new <id>")
@@ -4379,93 +4272,10 @@ async function handleGroups(
   }
 }
 
-/**
- * Audit Handler
- */
-async function handleAudit(
-  id?: string,
-  options?: {
-    threshold?: string;
-    exit?: boolean;
-    exitable?: boolean;
-    all?: boolean;
-    interactiveIgnore?: boolean;
-    backup?: string;
-    key?: string;
-  },
-) {
-  if (options?.exit || options?.exitable) {
-    try {
-      let room: Room | null = null;
-      if (id) {
-        room = getRoomById(id);
-        if (!room) {
-          console.error(
-            pc.red(
-              `\n❌ Error: Room '${id}' not found. Use 'wape rooms list' to see all rooms.\n`,
-            ),
-          );
-          process.exit(1);
-        }
-      }
-
-      const { db, groups } = await loadDbAndGroups(
-        options?.backup,
-        options?.key,
-      );
-
-      let targetGroups = groups;
-      if (room) {
-        const resolved = resolveRoomGroups(room, groups);
-        const activeJids = new Set(
-          resolved.resolvedItems
-            .filter((item) => !item.isMissing && item.resolvedJidRowId !== null)
-            .map((item) => item.resolvedJidRowId!),
-        );
-        targetGroups = groups.filter((g) => activeJids.has(g.jidRowId));
-      }
-
-      const flagged = await auditExitableGroups(db, targetGroups);
-      printExitableAudit(flagged, targetGroups.length, {
-        roomContext: room,
-      });
-
-      if (options?.interactiveIgnore && flagged.length > 0) {
-        const groupsByJidRowId = new Map(groups.map((g) => [g.jidRowId, g]));
-        const itemsToIgnore = flagged.map((item) => {
-          const live = groupsByJidRowId.get(item.groupJidRowId);
-          return {
-            jidString: live?.jidString ?? String(item.groupJidRowId),
-            subject: item.subject,
-            communityName: item.communityName,
-            participantCount: item.totalMembers,
-            isCommunityRoot: item.isCommunityRoot ?? live?.isCommunityRoot,
-            isAnnouncement: item.isAnnouncement ?? live?.isAnnouncement,
-            isSubgroup: live?.isSubgroup,
-            isStandalone: live?.isStandalone,
-          };
-        });
-
-        await ignoreAuditItemsInteractive(itemsToIgnore);
-      }
-    } catch (error) {
-      console.error(
-        pc.red(
-          `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      );
-      process.exit(1);
-    }
-    return;
-  }
-
-  await executeRoomAudit(id, options);
-}
-
 const groupsCmd = program
   .command("groups")
   .alias("group")
-  .description("List, rank, audit, or ignore WhatsApp group chats");
+  .description("List, rank, or ignore WhatsApp group chats");
 
 groupsCmd
   .command("list [query...]", { isDefault: true })
@@ -4517,38 +4327,6 @@ groupsCmd
   )
   .option("-l, --limit <number>", "Limit number of matching results returned")
   .action(handleGroupLookup);
-
-groupsCmd
-  .command("audit [id]")
-  .description(
-    "Audit WhatsApp groups: check room demographics (-t, --threshold) or find groups to leave/delete (-e, --exit)",
-  )
-  .option(
-    "-t, --threshold <percent>",
-    "Audit room for groups exceeding non-Nigerian percentage threshold (default: 50)",
-  )
-  .option(
-    "-e, --exit",
-    "Scan all groups to find inactive, dead, temporary, or spam groups recommended for leaving/deleting",
-    false,
-  )
-  .option("--exitable", "Alias for --exit", false)
-  .option(
-    "-a, --all",
-    "Show all groups in the room, including non-flagged ones",
-    false,
-  )
-  .option(
-    "-i, --interactive-ignore",
-    "Interactively select flagged groups from the audit output to ignore from future audits",
-    false,
-  )
-  .option(
-    "-b, --backup <path>",
-    "Path to WhatsApp backup file (.crypt15, .crypt14, .crypt12, or decrypted SQLite .db)",
-  )
-  .option("-k, --key <key>", "Decryption key for encrypted backups")
-  .action(handleAudit);
 
 groupsCmd
   .command("ignore")
@@ -5154,36 +4932,6 @@ const sourceCmd = program
 /**
  * Backward-Compatibility Root Command Aliases (Hidden from help)
  */
-program
-  .command("audit [id]", { hidden: true })
-  .description("Legacy alias for 'wape groups audit'")
-  .option(
-    "-t, --threshold <percent>",
-    "Audit room for groups exceeding non-Nigerian percentage threshold (default: 50)",
-  )
-  .option(
-    "-e, --exit",
-    "Scan all groups to find inactive, dead, temporary, or spam groups recommended for leaving/deleting",
-    false,
-  )
-  .option("--exitable", "Alias for --exit", false)
-  .option(
-    "-a, --all",
-    "Show all groups in the room, including non-flagged ones",
-    false,
-  )
-  .option(
-    "-i, --interactive-ignore",
-    "Interactively select flagged groups from the audit output to ignore from future audits",
-    false,
-  )
-  .option(
-    "-b, --backup <path>",
-    "Path to WhatsApp backup file (.crypt15, .crypt14, .crypt12, or decrypted SQLite .db)",
-  )
-  .option("-k, --key <key>", "Decryption key for encrypted backups")
-  .action(handleAudit);
-
 program
   .command("ignore [action]", { hidden: true })
   .description("Legacy alias for 'wape groups ignore'")
