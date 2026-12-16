@@ -16,6 +16,12 @@ interface WorkerRequest {
   recentCutoff?: number;
   cutoffSeconds?: number;
   nowSeconds?: number;
+  groupStarts?: {
+    jid: number;
+    startSeconds: number;
+    inviteStartSeconds: number;
+  }[];
+  selfJidRowIds?: number[];
 }
 
 function openReadonly(dbPath: string): Database {
@@ -74,6 +80,7 @@ function participantPhoneRows(
   jids: number[],
 ): {
   groupJidRowId: number;
+  userJidRowId: number;
   addTimestamp: number | null;
   phone: string | null;
 }[] {
@@ -83,6 +90,7 @@ function participantPhoneRows(
       .query(
         `SELECT
            gpu.group_jid_row_id as groupJidRowId,
+           gpu.user_jid_row_id as userJidRowId,
            gpu.add_timestamp as addTimestamp,
            COALESCE(
              CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
@@ -96,6 +104,7 @@ function participantPhoneRows(
       )
       .all(...jids) as {
       groupJidRowId: number;
+      userJidRowId: number;
       addTimestamp: number | null;
       phone: string | null;
     }[];
@@ -104,6 +113,7 @@ function participantPhoneRows(
       .query(
         `SELECT
            gpu.group_jid_row_id as groupJidRowId,
+           gpu.user_jid_row_id as userJidRowId,
            gpu.add_timestamp as addTimestamp,
            CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone
          FROM group_participant_user gpu
@@ -112,6 +122,7 @@ function participantPhoneRows(
       )
       .all(...jids) as {
       groupJidRowId: number;
+      userJidRowId: number;
       addTimestamp: number | null;
       phone: string | null;
     }[];
@@ -122,6 +133,19 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
   const jids = req.jids ?? [];
   const cutoffSeconds = req.cutoffSeconds ?? 0;
   const nowSeconds = req.nowSeconds ?? 0;
+  const startByGroup = new Map<number, number>(
+    (req.groupStarts ?? []).map((groupStart) => [
+      groupStart.jid,
+      groupStart.startSeconds,
+    ]),
+  );
+  const inviteStartByGroup = new Map<number, number>(
+    (req.groupStarts ?? []).map((groupStart) => [
+      groupStart.jid,
+      groupStart.inviteStartSeconds,
+    ]),
+  );
+  const selfJidRowIds = new Set(req.selfJidRowIds ?? []);
   const stats = new Map<
     number,
     {
@@ -151,7 +175,16 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
         row.addTimestamp > 1000000000000
           ? row.addTimestamp / 1000
           : row.addTimestamp;
-      if (timestampSeconds >= cutoffSeconds && timestampSeconds <= nowSeconds) {
+      const observedStartSeconds =
+        startByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
+      const isObservedJoin =
+        timestampSeconds >= observedStartSeconds &&
+        timestampSeconds <= nowSeconds &&
+        !(
+          observedStartSeconds > cutoffSeconds &&
+          selfJidRowIds.has(row.userJidRowId)
+        );
+      if (isObservedJoin) {
         s.newMembers++;
         if (isNigerian) s.newNigerianCount++;
       }
@@ -159,40 +192,60 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
   }
 
   const placeholders = jids.map(() => "?").join(",");
+  const queryCutoffSeconds = Math.min(
+    cutoffSeconds,
+    ...jids.map((jid) => inviteStartByGroup.get(jid) ?? cutoffSeconds),
+  );
   // No local fallback here: a failure must report back so the caller runs
-  // its sequential path, which has the invite-only fallback query.
-  const messageRows = db
+  // its sequential path, which has the invite-only fallback query. Rows are
+  // streamed and filtered per group so short tenure groups only count
+  // messages since the owner joined, without materialising every message.
+  // Invite links keep their original semantics of every link seen since
+  // the owner joined, independent of the ranking window.
+  const messageRowIter = db
     .query(
       `SELECT
            c.jid_row_id as groupJidRowId,
-           SUM(
-             CASE
-               WHEN (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?
-                AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?
-               THEN 1 ELSE 0
-             END
-           ) as messageCount,
-           GROUP_CONCAT(CASE WHEN m.text_data LIKE '%chat.whatsapp.com%' THEN m.text_data END, char(10)) as inviteTexts
+           m.text_data as textData,
+           m.timestamp as timestamp
          FROM message m
          INNER JOIN chat c ON m.chat_row_id = c._id
          WHERE c.jid_row_id IN (${placeholders})
-         GROUP BY c.jid_row_id`,
+           AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?
+           AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?`,
     )
-    .all(cutoffSeconds, nowSeconds, ...jids) as {
+    .iterate(...jids, queryCutoffSeconds, nowSeconds) as Iterable<{
     groupJidRowId: number;
-    messageCount: number;
-    inviteTexts: string | null;
-  }[];
+    textData: string | null;
+    timestamp: number | null;
+  }>;
 
   const messagesByGroup = new Map<number, number>();
-  const invitesByGroup = new Map<number, string[]>();
-  for (const row of messageRows) {
-    messagesByGroup.set(row.groupJidRowId, row.messageCount ?? 0);
-    if (row.inviteTexts) {
-      invitesByGroup.set(
+  const invitesByGroup = new Map<number, Set<string>>();
+  for (const row of messageRowIter) {
+    if (row.timestamp === null || !Number.isFinite(row.timestamp)) continue;
+    const timestampSeconds =
+      row.timestamp > 1000000000000 ? row.timestamp / 1000 : row.timestamp;
+    const observedStartSeconds =
+      startByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
+    const inviteStartSeconds =
+      inviteStartByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
+    if (timestampSeconds < inviteStartSeconds) continue;
+    if (timestampSeconds >= observedStartSeconds) {
+      messagesByGroup.set(
         row.groupJidRowId,
-        collectInviteCodes(row.inviteTexts.split("\n")),
+        (messagesByGroup.get(row.groupJidRowId) ?? 0) + 1,
       );
+    }
+    if (row.textData && row.textData.includes("chat.whatsapp.com")) {
+      let codes = invitesByGroup.get(row.groupJidRowId);
+      if (!codes) {
+        codes = new Set();
+        invitesByGroup.set(row.groupJidRowId, codes);
+      }
+      for (const code of collectInviteCodes([row.textData])) {
+        codes.add(code);
+      }
     }
   }
 
@@ -208,7 +261,7 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
       newMembers: s?.newMembers ?? 0,
       newNigerianCount: s?.newNigerianCount ?? 0,
       messageCount: messagesByGroup.get(groupJidRowId) ?? 0,
-      inviteCodes: invitesByGroup.get(groupJidRowId) ?? [],
+      inviteCodes: Array.from(invitesByGroup.get(groupJidRowId) ?? []),
     };
   });
 }
