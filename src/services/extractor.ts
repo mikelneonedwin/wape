@@ -996,6 +996,137 @@ export function getOwnerJidRowIds(db: AppDatabase): Set<number> {
   return ownerRowIds;
 }
 
+function timestampToMs(timestamp: number): number {
+  return timestamp > 1_000_000_000_000 ? timestamp : timestamp * 1000;
+}
+
+/**
+ * Resolves the backup owner's own JID row ids using only strong self
+ * signals (JID type 11, lid_me/status_me servers, or the detected owner
+ * phone), expanded through jid_map so both phone and LID participant rows
+ * match. Unlike getOwnerJidRowIds this never guesses an owner, because a
+ * guessed join date would silently distort tenure aware ranking.
+ */
+async function getSelfJidRowIds(db: AppDatabase): Promise<Set<number>> {
+  const selfRowIds = new Set<number>();
+
+  try {
+    const rows = db.$client
+      .query<{ _id: number }, []>(
+        `SELECT _id FROM jid WHERE type = 11 OR server IN ('lid_me', 'status_me')`,
+      )
+      .all();
+    for (const row of rows) {
+      if (row._id) selfRowIds.add(row._id);
+    }
+  } catch {
+    // Graceful fallback if type column doesn't exist
+  }
+
+  try {
+    const ownerPhone = await detectWhatsAppOwnerPhone(db);
+    if (ownerPhone) {
+      const digits = ownerPhone.replace(/\D/g, "");
+      const variants = new Set<string>([digits, `+${digits}`]);
+      if (digits.startsWith("234") && digits.length === 13) {
+        variants.add(digits.slice(3));
+        variants.add(`0${digits.slice(3)}`);
+      }
+      if (digits.startsWith("0") && digits.length === 11) {
+        variants.add(digits.slice(1));
+      }
+      for (const variant of variants) {
+        const rows = db.$client
+          .query<{ _id: number }, [string]>(
+            `SELECT _id FROM jid WHERE server = 's.whatsapp.net' AND user = ?`,
+          )
+          .all(variant);
+        for (const row of rows) {
+          if (row._id) selfRowIds.add(row._id);
+        }
+      }
+    }
+  } catch {
+    // Owner phone lookup is best effort for tenure detection
+  }
+
+  if (selfRowIds.size === 0) return selfRowIds;
+
+  try {
+    const ids = Array.from(selfRowIds);
+    const placeholders = ids.map(() => "?").join(",");
+    const rows = db.$client
+      .query<{ lidRowId: number; jidRowId: number }, number[]>(
+        `SELECT lid_row_id as lidRowId, jid_row_id as jidRowId
+         FROM jid_map
+         WHERE lid_row_id IN (${placeholders}) OR jid_row_id IN (${placeholders})`,
+      )
+      .all(...ids, ...ids);
+    for (const row of rows) {
+      if (row.lidRowId) selfRowIds.add(row.lidRowId);
+      if (row.jidRowId) selfRowIds.add(row.jidRowId);
+    }
+  } catch {
+    // JID map may not exist in older backups
+  }
+
+  return selfRowIds;
+}
+
+/**
+ * Returns the exact time the owner joined each group, taken from the
+ * owner's own group_participant_user.add_timestamp row, in milliseconds.
+ * Groups without a usable owner row or timestamp are omitted.
+ */
+function getOwnerJoinedAtByGroup(
+  db: AppDatabase,
+  groupJidRowIds: number[],
+  selfRowIds: Set<number>,
+  nowMs: number,
+): Map<number, number> {
+  const joinedAtByGroup = new Map<number, number>();
+  if (groupJidRowIds.length === 0 || selfRowIds.size === 0) {
+    return joinedAtByGroup;
+  }
+
+  try {
+    const selfIds = Array.from(selfRowIds);
+    const selfPlaceholders = selfIds.map(() => "?").join(",");
+    const groupPlaceholders = groupJidRowIds.map(() => "?").join(",");
+    const rows = db.$client
+      .query<
+        {
+          groupJidRowId: number;
+          addTimestamp: number | null;
+        },
+        number[]
+      >(
+        `SELECT group_jid_row_id as groupJidRowId, add_timestamp as addTimestamp
+         FROM group_participant_user
+         WHERE user_jid_row_id IN (${selfPlaceholders})
+           AND group_jid_row_id IN (${groupPlaceholders})`,
+      )
+      .all(...selfIds, ...groupJidRowIds);
+
+    for (const row of rows) {
+      if (row.addTimestamp === null || !Number.isFinite(row.addTimestamp)) {
+        continue;
+      }
+      if (row.addTimestamp <= 0) continue;
+      const joinedAtMs = timestampToMs(row.addTimestamp);
+      if (!Number.isFinite(joinedAtMs) || joinedAtMs > nowMs) continue;
+      const existing = joinedAtByGroup.get(row.groupJidRowId);
+      if (existing === undefined || joinedAtMs < existing) {
+        joinedAtByGroup.set(row.groupJidRowId, joinedAtMs);
+      }
+    }
+  } catch {
+    // Leave join times unknown so ranking falls back to the full window
+  }
+
+  return joinedAtByGroup;
+}
+
 export interface GroupProvenanceExtraction {
   uniqueNigerianNumbers: Set<string>;
   groupPhonesMap: Map<number, Set<string>>;
@@ -1395,6 +1526,8 @@ export interface GroupDemographics {
   isStandalone?: boolean;
 }
 
+export const MINIMUM_OBSERVATION_DAYS = 7;
+
 export interface RoomGroupRank {
   groupJidRowId: number;
   subject: string;
@@ -1408,6 +1541,9 @@ export interface RoomGroupRank {
   uniqueInviteLinks: number;
   messagesPerDay: number;
   acceptanceScore: number;
+  joinedAtMs?: number | null;
+  tenureDays?: number | null;
+  observationDays?: number;
 }
 
 export async function rankRoomGroups(
@@ -1426,6 +1562,37 @@ export async function rankRoomGroups(
   const cutoffSeconds = nowSeconds - windowDays * 24 * 60 * 60;
   const groupJidRowIds = groups.map((group) => group.jidRowId);
   const placeholders = groupJidRowIds.map(() => "?").join(",");
+
+  const selfJidRowIds = await getSelfJidRowIds(db);
+  const joinedAtByGroup = getOwnerJoinedAtByGroup(
+    db,
+    groupJidRowIds,
+    selfJidRowIds,
+    nowMs,
+  );
+  const tenureDaysByGroup = new Map<number, number>();
+  const observationDaysByGroup = new Map<number, number>();
+  // Rates are never extrapolated from fewer than seven days of observation
+  // when the window allows it, so a one or two day burst cannot be scaled
+  // up to a full window at full weight.
+  const minimumObservationDays = Math.min(MINIMUM_OBSERVATION_DAYS, windowDays);
+  for (const groupJidRowId of groupJidRowIds) {
+    const joinedAtMs = joinedAtByGroup.get(groupJidRowId);
+    if (joinedAtMs === undefined) {
+      observationDaysByGroup.set(groupJidRowId, windowDays);
+      continue;
+    }
+    const tenureDays = Math.max(0, (nowMs - joinedAtMs) / 86_400_000);
+    tenureDaysByGroup.set(groupJidRowId, tenureDays);
+    observationDaysByGroup.set(
+      groupJidRowId,
+      Math.min(windowDays, Math.max(minimumObservationDays, tenureDays)),
+    );
+  }
+  const shortTenureGroupIds = groupJidRowIds.filter((groupJidRowId) => {
+    const tenureDays = tenureDaysByGroup.get(groupJidRowId);
+    return tenureDays !== undefined && tenureDays < windowDays;
+  });
 
   const stats = new Map<
     number,
@@ -1446,12 +1613,34 @@ export async function rankRoomGroups(
     });
   }
 
-  const parallelRank = await tryParallelRank(
+  const observedStartSecondsByGroup = new Map<number, number>(
+    groupJidRowIds.map((groupJidRowId) => {
+      const tenureDays = tenureDaysByGroup.get(groupJidRowId);
+      const joinedAtMs = joinedAtByGroup.get(groupJidRowId);
+      const startSeconds =
+        tenureDays !== undefined &&
+        tenureDays < windowDays &&
+        joinedAtMs !== undefined
+          ? joinedAtMs / 1000
+          : cutoffSeconds;
+      return [groupJidRowId, startSeconds];
+    }),
+  );
+  const inviteStartSecondsByGroup = new Map<number, number>(
+    groupJidRowIds.map((groupJidRowId) => {
+      const joinedAtMs = joinedAtByGroup.get(groupJidRowId);
+      return [groupJidRowId, joinedAtMs === undefined ? 0 : joinedAtMs / 1000];
+    }),
+  );
+  const parallelRank = await tryParallelRank({
     db,
     groups,
     cutoffSeconds,
     nowSeconds,
-  );
+    startSecondsByGroup: observedStartSecondsByGroup,
+    inviteStartSecondsByGroup,
+    selfJidRowIds,
+  });
   if (!parallelRank) {
     const query = `
     SELECT
@@ -1603,6 +1792,209 @@ export async function rankRoomGroups(
     }
   }
 
+  // The parallel worker already applies per-group observed starts, so this
+  // recount only runs on the sequential fallback path.
+  if (!parallelRank && shortTenureGroupIds.length > 0) {
+    const shortPlaceholders = shortTenureGroupIds.map(() => "?").join(",");
+    const observedStartMsByGroup = new Map<number, number>();
+    for (const groupJidRowId of shortTenureGroupIds) {
+      const joinedAtMs = joinedAtByGroup.get(groupJidRowId);
+      if (joinedAtMs !== undefined) {
+        observedStartMsByGroup.set(groupJidRowId, joinedAtMs);
+      }
+    }
+
+    try {
+      const participantQuery = `
+    SELECT
+      gpu.group_jid_row_id as groupJidRowId,
+      gpu.user_jid_row_id as userJidRowId,
+      gpu.add_timestamp as addTimestamp,
+      COALESCE(
+        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
+        CASE WHEN pj.server = 's.whatsapp.net' THEN pj.user END
+      ) as phone
+    FROM group_participant_user gpu
+    LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+    LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
+    LEFT JOIN jid pj ON jm.jid_row_id = pj._id
+    WHERE gpu.group_jid_row_id IN (${shortPlaceholders})
+  `;
+      let participantRows: Iterable<{
+        groupJidRowId: number;
+        userJidRowId: number;
+        addTimestamp: number | null;
+        phone: string | null;
+      }> = [];
+      try {
+        participantRows = db.$client
+          .query(participantQuery)
+          .iterate(...shortTenureGroupIds) as Iterable<{
+          groupJidRowId: number;
+          userJidRowId: number;
+          addTimestamp: number | null;
+          phone: string | null;
+        }>;
+      } catch {
+        const fallbackQuery = `
+      SELECT
+        gpu.group_jid_row_id as groupJidRowId,
+        gpu.user_jid_row_id as userJidRowId,
+        gpu.add_timestamp as addTimestamp,
+        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone
+      FROM group_participant_user gpu
+      LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+      WHERE gpu.group_jid_row_id IN (${shortPlaceholders})
+    `;
+        participantRows = db.$client
+          .query(fallbackQuery)
+          .iterate(...shortTenureGroupIds) as Iterable<{
+          groupJidRowId: number;
+          userJidRowId: number;
+          addTimestamp: number | null;
+          phone: string | null;
+        }>;
+      }
+
+      const observedJoins = new Map<
+        number,
+        { newMembers: number; newNigerianCount: number }
+      >();
+      for (const groupJidRowId of shortTenureGroupIds) {
+        observedJoins.set(groupJidRowId, {
+          newMembers: 0,
+          newNigerianCount: 0,
+        });
+      }
+      for (const row of participantRows) {
+        const observedStartMs = observedStartMsByGroup.get(row.groupJidRowId);
+        if (observedStartMs === undefined) continue;
+        if (selfJidRowIds.has(row.userJidRowId)) continue;
+        if (row.addTimestamp === null || !Number.isFinite(row.addTimestamp)) {
+          continue;
+        }
+        const joinedAtMs = timestampToMs(row.addTimestamp);
+        if (joinedAtMs < observedStartMs || joinedAtMs > nowMs) continue;
+        const counts = observedJoins.get(row.groupJidRowId);
+        if (!counts) continue;
+        counts.newMembers++;
+        const isNigerian =
+          row.phone !== null &&
+          normalizeNigerianPhoneNumber(row.phone) !== null;
+        if (isNigerian) counts.newNigerianCount++;
+      }
+      for (const groupJidRowId of shortTenureGroupIds) {
+        const groupStats = stats.get(groupJidRowId);
+        const counts = observedJoins.get(groupJidRowId);
+        if (groupStats && counts) {
+          groupStats.newMembers = counts.newMembers;
+          groupStats.newNigerianCount = counts.newNigerianCount;
+        }
+      }
+    } catch {
+      // Keep the full window join counts if the observed recount fails
+    }
+
+    try {
+      const messageRowIter = db.$client
+        .query(
+          `
+      SELECT
+        c.jid_row_id as groupJidRowId,
+        m.text_data as textData,
+        m.timestamp as timestamp
+      FROM message m
+      INNER JOIN chat c ON m.chat_row_id = c._id
+      WHERE c.jid_row_id IN (${shortPlaceholders})
+        AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?
+        AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?
+    `,
+        )
+        .iterate(
+          ...shortTenureGroupIds,
+          cutoffSeconds,
+          nowSeconds,
+        ) as Iterable<{
+        groupJidRowId: number;
+        textData: string | null;
+        timestamp: number | null;
+      }>;
+      const observedMessages = new Map<number, number>();
+      for (const groupJidRowId of shortTenureGroupIds) {
+        observedMessages.set(groupJidRowId, 0);
+        inviteLinksByGroup.set(groupJidRowId, new Set());
+      }
+      for (const row of messageRowIter) {
+        const observedStartMs = observedStartMsByGroup.get(row.groupJidRowId);
+        if (observedStartMs === undefined) continue;
+        if (row.timestamp === null || !Number.isFinite(row.timestamp)) {
+          continue;
+        }
+        const messageAtMs = timestampToMs(row.timestamp);
+        if (messageAtMs < observedStartMs || messageAtMs > nowMs) continue;
+        observedMessages.set(
+          row.groupJidRowId,
+          (observedMessages.get(row.groupJidRowId) ?? 0) + 1,
+        );
+        collectInvites(row.groupJidRowId, row.textData);
+      }
+      for (const groupJidRowId of shortTenureGroupIds) {
+        messagesByGroup.set(
+          groupJidRowId,
+          observedMessages.get(groupJidRowId) ?? 0,
+        );
+      }
+    } catch {
+      // Keep the full window message counts if the observed recount fails
+    }
+  }
+
+  const settledKnownTenureGroupIds = groupJidRowIds.filter(
+    (groupJidRowId) =>
+      joinedAtByGroup.has(groupJidRowId) &&
+      !shortTenureGroupIds.includes(groupJidRowId),
+  );
+  if (!parallelRank && settledKnownTenureGroupIds.length > 0) {
+    try {
+      const settledPlaceholders = settledKnownTenureGroupIds
+        .map(() => "?")
+        .join(",");
+      const inviteRowIter = db.$client
+        .query(
+          `
+      SELECT
+        c.jid_row_id as groupJidRowId,
+        m.text_data as textData,
+        m.timestamp as timestamp
+      FROM message m
+      INNER JOIN chat c ON m.chat_row_id = c._id
+      WHERE c.jid_row_id IN (${settledPlaceholders})
+        AND m.text_data LIKE '%chat.whatsapp.com%'
+        AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?
+    `,
+        )
+        .iterate(...settledKnownTenureGroupIds, nowSeconds) as Iterable<{
+        groupJidRowId: number;
+        textData: string | null;
+        timestamp: number | null;
+      }>;
+      for (const groupJidRowId of settledKnownTenureGroupIds) {
+        inviteLinksByGroup.set(groupJidRowId, new Set());
+      }
+      for (const row of inviteRowIter) {
+        const joinedAtMs = joinedAtByGroup.get(row.groupJidRowId);
+        if (joinedAtMs === undefined) continue;
+        if (row.timestamp === null || !Number.isFinite(row.timestamp)) {
+          continue;
+        }
+        if (timestampToMs(row.timestamp) < joinedAtMs) continue;
+        collectInvites(row.groupJidRowId, row.textData);
+      }
+    } catch {
+      // Keep the combined invite counts if the since-join recount fails
+    }
+  }
+
   const ranked = groups.map((group) => {
     const groupStats = stats.get(group.jidRowId)!;
     const nigerianPercentage =
@@ -1624,6 +2016,11 @@ export async function rankRoomGroups(
           )
         : 0;
 
+    const joinedAtMs = joinedAtByGroup.get(group.jidRowId) ?? null;
+    const tenureDays = tenureDaysByGroup.get(group.jidRowId) ?? null;
+    const observationDays =
+      observationDaysByGroup.get(group.jidRowId) ?? windowDays;
+
     return {
       groupJidRowId: group.jidRowId,
       subject: group.subject,
@@ -1631,14 +2028,21 @@ export async function rankRoomGroups(
       nigerianCount: groupStats.nigerianCount,
       nigerianPercentage,
       newMembers: groupStats.newMembers,
-      joinRatePerDay: Number((groupStats.newMembers / windowDays).toFixed(2)),
+      joinRatePerDay: Number(
+        (groupStats.newMembers / observationDays).toFixed(2),
+      ),
       newNigerianCount: groupStats.newNigerianCount,
       newNigerianPercentage,
       uniqueInviteLinks: inviteLinksByGroup.get(group.jidRowId)?.size ?? 0,
       messagesPerDay: Number(
-        ((messagesByGroup.get(group.jidRowId) ?? 0) / windowDays).toFixed(2),
+        ((messagesByGroup.get(group.jidRowId) ?? 0) / observationDays).toFixed(
+          2,
+        ),
       ),
       acceptanceScore: 0,
+      joinedAtMs,
+      tenureDays: tenureDays === null ? null : Number(tenureDays.toFixed(1)),
+      observationDays: Number(observationDays.toFixed(1)),
     };
   });
   const nigerianCountRef = Math.max(
@@ -1647,16 +2051,15 @@ export async function rankRoomGroups(
   );
   const newNigeriansPerDayRef = Math.max(
     3,
-    ...ranked.map((rank) => rank.newNigerianCount / windowDays),
+    ...ranked.map((rank) => rank.newNigerianCount / rank.observationDays),
   );
   const messagesPerDayRef = Math.max(
     10,
     ...ranked.map((rank) => rank.messagesPerDay),
   );
-  const invitesRef = Math.max(
-    5,
-    ...ranked.map((rank) => rank.uniqueInviteLinks),
-  );
+  const windowEquivalentInvites = (rank: (typeof ranked)[number]) =>
+    rank.uniqueInviteLinks * (windowDays / rank.observationDays);
+  const invitesRef = Math.max(5, ...ranked.map(windowEquivalentInvites));
   const newMembersConfidencePrior = Math.max(5, Math.min(25, windowDays * 0.7));
   const membersConfidencePrior = 25;
 
@@ -1667,6 +2070,13 @@ export async function rankRoomGroups(
   // 1.5 Incoming Nigerian purity (Bayesian-damped new Nigerian %)
   // 1.0 Group activity (log-scaled messages/day, gated by Nigerian ratio)
   // 0.5 Group discovery potential (log-scaled unique invites, gated by Nigerian ratio)
+  // Window based components use observationDays, the time since the owner
+  // joined the group capped at the requested window, so a group joined three
+  // days ago is not scored as if it had thirty days to prove itself. Tenures
+  // under seven days use a seven day denominator when the window allows it,
+  // which shrinks very short bursts instead of extrapolating them at full
+  // weight. Groups with an unknown join time, and groups joined at least
+  // one window ago, keep the original window denominators.
   for (const rank of ranked) {
     if (rank.totalMembers <= 0 || rank.nigerianCount <= 0) {
       rank.acceptanceScore = 0;
@@ -1683,16 +2093,24 @@ export async function rankRoomGroups(
         : 0;
     const purityConfidence =
       rank.totalMembers / (rank.totalMembers + membersConfidencePrior);
+    const effectiveNewMembersPrior =
+      rank.tenureDays === null || rank.tenureDays === undefined
+        ? newMembersConfidencePrior
+        : Math.max(
+            2,
+            Math.min(newMembersConfidencePrior, rank.observationDays * 0.7),
+          );
     const newPurityConfidence =
       rank.newMembers > 0
-        ? rank.newMembers / (rank.newMembers + newMembersConfidencePrior)
+        ? rank.newMembers / (rank.newMembers + effectiveNewMembersPrior)
         : 0;
     const nigerianYield = Math.pow(
       Math.max(0, rank.nigerianCount) / nigerianCountRef,
       0.7,
     );
     const newNigerianRate = Math.pow(
-      Math.max(0, rank.newNigerianCount / windowDays) / newNigeriansPerDayRef,
+      Math.max(0, rank.newNigerianCount / rank.observationDays) /
+        newNigeriansPerDayRef,
       0.65,
     );
     const activitySignal =
@@ -1700,7 +2118,7 @@ export async function rankRoomGroups(
         Math.log1p(messagesPerDayRef)) *
       nigerianRatio;
     const inviteSignal =
-      (Math.log1p(Math.max(0, rank.uniqueInviteLinks)) /
+      (Math.log1p(Math.max(0, windowEquivalentInvites(rank))) /
         Math.log1p(invitesRef)) *
       nigerianRatio;
 
@@ -2142,17 +2560,41 @@ interface ParallelRankRow {
   inviteCodes: string[];
 }
 
-async function tryParallelRank(
-  db: AppDatabase,
-  groups: { jidRowId: number }[],
-  cutoffSeconds: number,
-  nowSeconds: number,
-): Promise<ParallelRankRow[] | null> {
+async function tryParallelRank(options: {
+  db: AppDatabase;
+  groups: { jidRowId: number }[];
+  cutoffSeconds: number;
+  nowSeconds: number;
+  startSecondsByGroup: Map<number, number>;
+  inviteStartSecondsByGroup: Map<number, number>;
+  selfJidRowIds: Set<number>;
+}): Promise<ParallelRankRow[] | null> {
+  const {
+    db,
+    groups,
+    cutoffSeconds,
+    nowSeconds,
+    startSecondsByGroup,
+    inviteStartSecondsByGroup,
+    selfJidRowIds,
+  } = options;
+  const selfIds = Array.from(selfJidRowIds);
   const rows = await tryParallelGroupChunks<ParallelRankRow>(
     db,
     groups.map((g) => g.jidRowId),
     32,
-    (chunk) => ({ kind: "rank-chunk", jids: chunk, cutoffSeconds, nowSeconds }),
+    (chunk) => ({
+      kind: "rank-chunk",
+      jids: chunk,
+      cutoffSeconds,
+      nowSeconds,
+      groupStarts: chunk.map((jid) => ({
+        jid,
+        startSeconds: startSecondsByGroup.get(jid) ?? cutoffSeconds,
+        inviteStartSeconds: inviteStartSecondsByGroup.get(jid) ?? cutoffSeconds,
+      })),
+      selfJidRowIds: selfIds,
+    }),
   );
   if (
     !rows ||

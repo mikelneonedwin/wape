@@ -1,5 +1,6 @@
 import pc from "picocolors";
 import {
+  MINIMUM_OBSERVATION_DAYS,
   resolveRoomGroups,
   type ExitableGroupAudit,
   type GroupDemographics,
@@ -1045,12 +1046,36 @@ export const ROOM_RANK_SORT_FIELDS = [
 
 export type RoomRankSortField = (typeof ROOM_RANK_SORT_FIELDS)[number];
 
-function formatAcceptanceScore(score: number): string {
+export type AcceptanceScoreTier = "red" | "yellow" | "white" | "green";
+
+export function getAcceptanceScoreTier(score: number): AcceptanceScoreTier {
+  if (score >= 9) return "green";
+  if (score >= 7) return "white";
+  if (score >= 4) return "yellow";
+  return "red";
+}
+
+function formatAcceptanceScore(score: number, provisional = false): string {
   const formatted = score.toFixed(1);
-  if (score >= 7.5) return pc.bold(pc.green(formatted));
-  if (score >= 5) return pc.bold(pc.white(formatted));
-  if (score >= 3) return pc.bold(pc.yellow(formatted));
-  return pc.bold(pc.redBright(formatted));
+  if (provisional) return pc.dim(`${formatted}*`);
+  switch (getAcceptanceScoreTier(score)) {
+    case "green":
+      return pc.bold(pc.green(formatted));
+    case "white":
+      return pc.bold(pc.white(formatted));
+    case "yellow":
+      return pc.bold(pc.yellow(formatted));
+    case "red":
+      return pc.bold(pc.redBright(formatted));
+  }
+}
+
+function formatTenureDays(rank: RoomGroupRank): string {
+  if (rank.tenureDays === null || rank.tenureDays === undefined) {
+    return "unknown";
+  }
+  if (rank.tenureDays < 1) return "<1d";
+  return `${Math.floor(rank.tenureDays)}d`;
 }
 
 function normalizeRankGroupName(name: string): string {
@@ -1074,6 +1099,14 @@ export function printRoomRank(
   console.log(
     pc.cyan(`\nROOM RANK: ${room.id.toUpperCase()} (${ranks.length} groups)`),
   );
+  const provisionalThresholdDays = Math.min(
+    MINIMUM_OBSERVATION_DAYS,
+    Math.max(1, days),
+  );
+  const isProvisional = (rank: RoomGroupRank) =>
+    rank.tenureDays !== null &&
+    rank.tenureDays !== undefined &&
+    rank.tenureDays < provisionalThresholdDays;
   const sortBy = options.sortBy ?? "acceptance-score";
   const sortOrder = options.sortOrder ?? "desc";
   const sortValues: Record<RoomRankSortField, (rank: RoomGroupRank) => number> =
@@ -1101,9 +1134,10 @@ export function printRoomRank(
   });
   const columns = [
     "Group",
+    "In Group",
     "Members",
     "Nigerian",
-    `Joined/${days}d`,
+    "Observed Joins",
     "New Nigerian",
     "Unique Invites",
     "Msgs/day",
@@ -1111,13 +1145,14 @@ export function printRoomRank(
   ];
   const rows = sortedRanks.map((rank) => ({
     Group: normalizeRankGroupName(rank.subject),
+    "In Group": formatTenureDays(rank),
     Members: rank.totalMembers,
     Nigerian: `${rank.nigerianCount} (${rank.nigerianPercentage.toFixed(1)}%)`,
-    [`Joined/${days}d`]: `${rank.newMembers} (${rank.joinRatePerDay.toFixed(2)} / day)`,
+    "Observed Joins": `${rank.newMembers} (${rank.joinRatePerDay.toFixed(2)} / day)`,
     "New Nigerian": `${rank.newNigerianCount} (${rank.newNigerianPercentage.toFixed(1)}%)`,
     "Unique Invites": rank.uniqueInviteLinks,
     "Msgs/day": rank.messagesPerDay.toFixed(2),
-    Score: formatAcceptanceScore(rank.acceptanceScore),
+    Score: formatAcceptanceScore(rank.acceptanceScore, isProvisional(rank)),
   }));
   const width = process.stdout.columns ?? 80;
   const ansiPattern = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
@@ -1151,6 +1186,14 @@ export function printRoomRank(
   };
 
   console.table(rows.map((row) => ({ ...row, Group: truncate(row.Group) })));
+
+  if (sortedRanks.some(isProvisional)) {
+    console.log(
+      pc.dim(
+        `* Provisional (<${provisionalThresholdDays}d in group): score is dimmed until ${provisionalThresholdDays} days of observation.`,
+      ),
+    );
+  }
 }
 
 export function printExitableAudit(

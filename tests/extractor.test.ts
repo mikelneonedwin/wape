@@ -1493,6 +1493,408 @@ describe("Group and Community Extractor", () => {
     expect(ranks[4]!.acceptanceScore).toBe(0);
   });
 
+  it("normalizes window rates by how long the owner has been in each group", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+
+    const jidValues = [
+      `(1, '2348011111111', 's.whatsapp.net', 11)`,
+      `(100, '100000000000001', 'lid', NULL)`,
+    ];
+    for (let i = 2; i <= 17; i++) {
+      jidValues.push(
+        `(${i}, '23480${String(i).padStart(8, "0")}', 's.whatsapp.net', NULL)`,
+      );
+    }
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server, type) VALUES ${jidValues.join(",")};`,
+    );
+    sqlite.run(
+      `INSERT INTO jid_map (lid_row_id, jid_row_id, sort_id) VALUES (100, 1, 1);`,
+    );
+
+    const nowSeconds = 1_800_000_000;
+    const newJoinedSeconds = nowSeconds - 3 * 24 * 60 * 60;
+    const lidJoinedSeconds = nowSeconds - 5 * 24 * 60 * 60;
+    const oldJoinedSeconds = nowSeconds - 60 * 24 * 60 * 60;
+    const recentJoinSeconds = nowSeconds - 1 * 24 * 60 * 60;
+    const preJoinSeconds = nowSeconds - 20 * 24 * 60 * 60;
+
+    const participantValues: string[] = [];
+    // New Group: owner joined 3 days ago. Six members joined after the
+    // owner, ten joined in the 30 day window before the owner joined.
+    participantValues.push(`(201, 1, ${newJoinedSeconds})`);
+    for (let i = 2; i <= 7; i++) {
+      participantValues.push(`(201, ${i}, ${recentJoinSeconds})`);
+    }
+    for (let i = 8; i <= 17; i++) {
+      participantValues.push(`(201, ${i}, ${preJoinSeconds})`);
+    }
+    // Old Group: owner joined 60 days ago, same recent join counts.
+    participantValues.push(`(202, 1, ${oldJoinedSeconds})`);
+    for (let i = 2; i <= 7; i++) {
+      participantValues.push(`(202, ${i}, ${recentJoinSeconds})`);
+    }
+    for (let i = 8; i <= 17; i++) {
+      participantValues.push(`(202, ${i}, ${oldJoinedSeconds})`);
+    }
+    // Unknown Tenure Group: no owner participant row at all.
+    for (let i = 2; i <= 7; i++) {
+      participantValues.push(`(203, ${i}, ${recentJoinSeconds})`);
+    }
+    for (let i = 8; i <= 17; i++) {
+      participantValues.push(`(203, ${i}, ${preJoinSeconds})`);
+    }
+    // Lid Owner Group: the owner participant row uses the LID jid row
+    // that jid_map links to the owner's phone jid row.
+    participantValues.push(`(204, 100, ${lidJoinedSeconds})`);
+    for (let i = 2; i <= 7; i++) {
+      participantValues.push(`(204, ${i}, ${recentJoinSeconds})`);
+    }
+    for (let i = 8; i <= 11; i++) {
+      participantValues.push(`(204, ${i}, ${preJoinSeconds})`);
+    }
+    // Zero and future owner timestamps are unusable and stay unknown.
+    participantValues.push(`(205, 1, 0)`);
+    participantValues.push(`(206, 1, ${nowSeconds + 10 * 24 * 60 * 60})`);
+    for (let i = 2; i <= 7; i++) {
+      participantValues.push(`(205, ${i}, ${recentJoinSeconds})`);
+      participantValues.push(`(206, ${i}, ${recentJoinSeconds})`);
+    }
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id, add_timestamp) VALUES ${participantValues.join(",")};`,
+    );
+
+    sqlite.run(`
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (301, 201, 'New Group', 0),
+        (302, 202, 'Old Group', 0),
+        (303, 203, 'Unknown Tenure Group', 0),
+        (304, 204, 'Lid Owner Group', 0),
+        (305, 205, 'Zero Timestamp Group', 0),
+        (306, 206, 'Future Timestamp Group', 0);
+    `);
+
+    const messageValues: string[] = [];
+    for (let i = 1; i <= 29; i++) {
+      messageValues.push(`(301, 'hello ${i}', ${recentJoinSeconds * 1000})`);
+    }
+    messageValues.push(
+      `(301, 'join https://chat.whatsapp.com/ObservedLink', ${recentJoinSeconds * 1000})`,
+    );
+    for (let i = 1; i <= 5; i++) {
+      messageValues.push(
+        `(301, 'old https://chat.whatsapp.com/PreJoinLink${i}', ${preJoinSeconds * 1000})`,
+      );
+    }
+    for (let i = 1; i <= 30; i++) {
+      messageValues.push(`(302, 'hello ${i}', ${recentJoinSeconds * 1000})`);
+      messageValues.push(`(303, 'hello ${i}', ${recentJoinSeconds * 1000})`);
+    }
+    messageValues.push(
+      `(302, 'old https://chat.whatsapp.com/BeforeOldJoin', ${(nowSeconds - 70 * 24 * 60 * 60) * 1000})`,
+    );
+    for (let i = 1; i <= 10; i++) {
+      messageValues.push(`(304, 'hello ${i}', ${recentJoinSeconds * 1000})`);
+    }
+    sqlite.run(
+      `INSERT INTO message (chat_row_id, text_data, timestamp) VALUES ${messageValues.join(",")};`,
+    );
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 201, subject: "New Group" },
+        { jidRowId: 202, subject: "Old Group" },
+        { jidRowId: 203, subject: "Unknown Tenure Group" },
+        { jidRowId: 204, subject: "Lid Owner Group" },
+        { jidRowId: 205, subject: "Zero Timestamp Group" },
+        { jidRowId: 206, subject: "Future Timestamp Group" },
+      ],
+      30,
+      nowSeconds * 1000,
+    );
+
+    expect(ranks.map((rank) => rank.subject)).toEqual([
+      "New Group",
+      "Lid Owner Group",
+      "Unknown Tenure Group",
+      "Old Group",
+      "Future Timestamp Group",
+      "Zero Timestamp Group",
+    ]);
+
+    const newGroup = ranks.find((rank) => rank.subject === "New Group")!;
+    expect(newGroup.joinedAtMs).toBe(newJoinedSeconds * 1000);
+    expect(newGroup.tenureDays).toBe(3);
+    expect(newGroup.observationDays).toBe(7);
+    expect(newGroup.newMembers).toBe(6);
+    expect(newGroup.newNigerianCount).toBe(6);
+    expect(newGroup.joinRatePerDay).toBe(0.86);
+    expect(newGroup.messagesPerDay).toBe(4.29);
+    expect(newGroup.uniqueInviteLinks).toBe(1);
+    expect(newGroup.acceptanceScore).toBeGreaterThan(4);
+    expect(newGroup.acceptanceScore).toBeGreaterThan(
+      ranks.find((rank) => rank.subject === "Old Group")!.acceptanceScore,
+    );
+
+    const oldGroup = ranks.find((rank) => rank.subject === "Old Group")!;
+    expect(oldGroup.joinedAtMs).toBe(oldJoinedSeconds * 1000);
+    expect(oldGroup.tenureDays).toBe(60);
+    expect(oldGroup.observationDays).toBe(30);
+    expect(oldGroup.newMembers).toBe(6);
+    expect(oldGroup.joinRatePerDay).toBe(0.2);
+    expect(oldGroup.messagesPerDay).toBe(1);
+    expect(oldGroup.uniqueInviteLinks).toBe(0);
+
+    const unknownGroup = ranks.find(
+      (rank) => rank.subject === "Unknown Tenure Group",
+    )!;
+    expect(unknownGroup.joinedAtMs).toBeNull();
+    expect(unknownGroup.tenureDays).toBeNull();
+    expect(unknownGroup.observationDays).toBe(30);
+    expect(unknownGroup.newMembers).toBe(16);
+    expect(unknownGroup.joinRatePerDay).toBe(0.53);
+    expect(unknownGroup.messagesPerDay).toBe(1);
+
+    const lidGroup = ranks.find((rank) => rank.subject === "Lid Owner Group")!;
+    expect(lidGroup.joinedAtMs).toBe(lidJoinedSeconds * 1000);
+    expect(lidGroup.tenureDays).toBe(5);
+    expect(lidGroup.observationDays).toBe(7);
+    expect(lidGroup.newMembers).toBe(6);
+    expect(lidGroup.joinRatePerDay).toBe(0.86);
+    expect(lidGroup.messagesPerDay).toBe(1.43);
+
+    for (const subject of ["Zero Timestamp Group", "Future Timestamp Group"]) {
+      const unusableGroup = ranks.find((rank) => rank.subject === subject)!;
+      expect(unusableGroup.joinedAtMs).toBeNull();
+      expect(unusableGroup.tenureDays).toBeNull();
+      expect(unusableGroup.observationDays).toBe(30);
+      expect(unusableGroup.newMembers).toBe(6);
+    }
+
+    const weekRanks = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 201, subject: "New Group" },
+        { jidRowId: 202, subject: "Old Group" },
+        { jidRowId: 203, subject: "Unknown Tenure Group" },
+        { jidRowId: 204, subject: "Lid Owner Group" },
+        { jidRowId: 205, subject: "Zero Timestamp Group" },
+        { jidRowId: 206, subject: "Future Timestamp Group" },
+      ],
+      7,
+      nowSeconds * 1000,
+    );
+    const weekNewGroup = weekRanks.find(
+      (rank) => rank.subject === "New Group",
+    )!;
+    expect(weekNewGroup.tenureDays).toBe(3);
+    expect(weekNewGroup.observationDays).toBe(7);
+    expect(weekNewGroup.newMembers).toBe(6);
+    expect(weekNewGroup.joinRatePerDay).toBe(0.86);
+    expect(weekNewGroup.messagesPerDay).toBe(4.29);
+    expect(weekNewGroup.uniqueInviteLinks).toBe(1);
+  });
+
+  it("resolves owner tenure from the props phone when no type 11 row exists", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE props (key TEXT PRIMARY KEY, value TEXT);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+
+    const jidValues: string[] = [
+      `(1, '2348011111111', 's.whatsapp.net', NULL)`,
+    ];
+    for (let i = 2; i <= 11; i++) {
+      jidValues.push(
+        `(${i}, '23480${String(i).padStart(8, "0")}', 's.whatsapp.net', NULL)`,
+      );
+    }
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server, type) VALUES ${jidValues.join(",")};`,
+    );
+    sqlite.run(
+      `INSERT INTO props (key, value) VALUES ('my_jid', '2348011111111@s.whatsapp.net');`,
+    );
+
+    const nowSeconds = 1_800_000_000;
+    const ownerJoinedSeconds = nowSeconds - 4 * 24 * 60 * 60;
+    const recentJoinSeconds = nowSeconds - 1 * 24 * 60 * 60;
+    const preJoinSeconds = nowSeconds - 20 * 24 * 60 * 60;
+
+    const participantValues: string[] = [`(201, 1, ${ownerJoinedSeconds})`];
+    for (let i = 2; i <= 7; i++) {
+      participantValues.push(`(201, ${i}, ${recentJoinSeconds})`);
+    }
+    for (let i = 8; i <= 11; i++) {
+      participantValues.push(`(201, ${i}, ${preJoinSeconds})`);
+    }
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id, add_timestamp) VALUES ${participantValues.join(",")};`,
+    );
+    sqlite.run(`
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (301, 201, 'Phone Owner Group', 0);
+    `);
+    const messageValues: string[] = [];
+    for (let i = 1; i <= 14; i++) {
+      messageValues.push(`(301, 'hello ${i}', ${recentJoinSeconds * 1000})`);
+    }
+    sqlite.run(
+      `INSERT INTO message (chat_row_id, text_data, timestamp) VALUES ${messageValues.join(",")};`,
+    );
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [{ jidRowId: 201, subject: "Phone Owner Group" }],
+      30,
+      nowSeconds * 1000,
+    );
+
+    expect(ranks[0]?.joinedAtMs).toBe(ownerJoinedSeconds * 1000);
+    expect(ranks[0]?.tenureDays).toBe(4);
+    expect(ranks[0]?.observationDays).toBe(7);
+    expect(ranks[0]?.newMembers).toBe(6);
+    expect(ranks[0]?.joinRatePerDay).toBe(0.86);
+    expect(ranks[0]?.messagesPerDay).toBe(2);
+  });
+
+  it("applies observed starts in the parallel worker on a file backed database", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const testDbPath = join(tmpdir(), `rank_worker_tenure_${Date.now()}.db`);
+    const nowSeconds = 1_800_000_000;
+    const newJoinedSeconds = nowSeconds - 3 * 24 * 60 * 60;
+    const oldJoinedSeconds = nowSeconds - 60 * 24 * 60 * 60;
+    const recentJoinSeconds = nowSeconds - 1 * 24 * 60 * 60;
+    const preJoinSeconds = nowSeconds - 20 * 24 * 60 * 60;
+    let sqlite: InstanceType<typeof Database> | null = null;
+
+    try {
+      const rawDb = new Database(testDbPath, { create: true });
+      rawDb.run(`
+        CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+        CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+        CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+        CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+        CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+      `);
+
+      const jidValues = [`(1, '2348011111111', 's.whatsapp.net', 11)`];
+      for (let i = 2; i <= 17; i++) {
+        jidValues.push(
+          `(${i}, '23480${String(i).padStart(8, "0")}', 's.whatsapp.net', NULL)`,
+        );
+      }
+      rawDb.run(
+        `INSERT INTO jid (_id, user, server, type) VALUES ${jidValues.join(",")};`,
+      );
+
+      const workerGroups = [{ jidRowId: 1000, subject: "Worker New Group" }];
+      const chatValues: string[] = [`(2000, 1000, 'Worker New Group', 0)`];
+      for (let i = 1; i <= 31; i++) {
+        workerGroups.push({
+          jidRowId: 1000 + i,
+          subject: `Filler Group ${i}`,
+        });
+        chatValues.push(`(${2000 + i}, ${1000 + i}, 'Filler Group ${i}', 0)`);
+      }
+      rawDb.run(
+        `INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES ${chatValues.join(",")};`,
+      );
+
+      const participantValues: string[] = [`(1000, 1, ${newJoinedSeconds})`];
+      for (let i = 2; i <= 7; i++) {
+        participantValues.push(`(1000, ${i}, ${recentJoinSeconds})`);
+      }
+      for (let i = 8; i <= 17; i++) {
+        participantValues.push(`(1000, ${i}, ${preJoinSeconds})`);
+      }
+      for (let groupIndex = 1; groupIndex <= 31; groupIndex++) {
+        const groupJidRowId = 1000 + groupIndex;
+        participantValues.push(`(${groupJidRowId}, 1, ${oldJoinedSeconds})`);
+        for (let i = 2; i <= 4; i++) {
+          participantValues.push(
+            `(${groupJidRowId}, ${i}, ${recentJoinSeconds})`,
+          );
+        }
+      }
+      rawDb.run(
+        `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id, add_timestamp) VALUES ${participantValues.join(",")};`,
+      );
+
+      const messageValues: string[] = [];
+      for (let i = 1; i <= 29; i++) {
+        messageValues.push(`(2000, 'hello ${i}', ${recentJoinSeconds * 1000})`);
+      }
+      messageValues.push(
+        `(2000, 'join https://chat.whatsapp.com/ObservedLink', ${recentJoinSeconds * 1000})`,
+      );
+      for (let i = 1; i <= 5; i++) {
+        messageValues.push(
+          `(2000, 'old https://chat.whatsapp.com/PreJoinLink${i}', ${preJoinSeconds * 1000})`,
+        );
+      }
+      rawDb.run(
+        `INSERT INTO message (chat_row_id, text_data, timestamp) VALUES ${messageValues.join(",")};`,
+      );
+      rawDb.close();
+
+      sqlite = new Database(testDbPath);
+      const db = drizzle({ client: sqlite, schema });
+      const ranks = await rankRoomGroups(
+        db,
+        workerGroups,
+        30,
+        nowSeconds * 1000,
+      );
+
+      const workerNewGroup = ranks.find(
+        (rank) => rank.subject === "Worker New Group",
+      )!;
+      expect(workerNewGroup.joinedAtMs).toBe(newJoinedSeconds * 1000);
+      expect(workerNewGroup.tenureDays).toBe(3);
+      expect(workerNewGroup.observationDays).toBe(7);
+      expect(workerNewGroup.newMembers).toBe(6);
+      expect(workerNewGroup.newNigerianCount).toBe(6);
+      expect(workerNewGroup.joinRatePerDay).toBe(0.86);
+      expect(workerNewGroup.messagesPerDay).toBe(4.29);
+      expect(workerNewGroup.uniqueInviteLinks).toBe(1);
+    } finally {
+      sqlite?.close();
+      for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+        rmSync(`${testDbPath}${suffix}`, { force: true });
+      }
+    }
+  });
+
   it("filters out exited groups from demographic audit", async () => {
     const { Database } = await import("bun:sqlite");
     const { drizzle } = await import("drizzle-orm/bun-sqlite");
@@ -2701,6 +3103,19 @@ describe("Chat Exporter & Search Service", () => {
     }
   });
 
+  it("maps acceptance scores to shrinking colour tiers", async () => {
+    const { getAcceptanceScoreTier } = await import("../src/cli/room-manager");
+
+    expect(getAcceptanceScoreTier(0)).toBe("red");
+    expect(getAcceptanceScoreTier(3.9)).toBe("red");
+    expect(getAcceptanceScoreTier(4.0)).toBe("yellow");
+    expect(getAcceptanceScoreTier(6.9)).toBe("yellow");
+    expect(getAcceptanceScoreTier(7.0)).toBe("white");
+    expect(getAcceptanceScoreTier(8.9)).toBe("white");
+    expect(getAcceptanceScoreTier(9.0)).toBe("green");
+    expect(getAcceptanceScoreTier(10.0)).toBe("green");
+  });
+
   it("prints room rank data with console.table columns", async () => {
     const { printRoomRank } = await import("../src/cli/room-manager");
     const logs: string[] = [];
@@ -2752,14 +3167,122 @@ describe("Chat Exporter & Search Service", () => {
       expect(logs.join("\n")).not.toContain(
         "A very long group name that must be shortened to fit the terminal",
       );
-      expect(logs.join("\n")).toContain("Joined/30d");
+      expect(logs.join("\n")).toContain("Observed Joins");
       expect(logs.join("\n")).toContain("New Nigerian");
       expect(logs.join("\n")).toContain("1234");
       expect(logs.join("\n")).toContain("900 (72.9%)");
       expect(logs.join("\n")).toContain('"Unique Invites":3');
       expect(logs.join("\n")).toContain('"Msgs/day":"12.50"');
       expect(logs.join("\n")).toContain("8.4");
-      expect(logs.join("\n")).not.toContain("\u001b[37m8.4");
+      expect(logs.join("\n")).toContain('"In Group":"unknown"');
+      expect(logs.join("\n")).not.toContain("Provisional");
+    } finally {
+      console.log = originalLog;
+      console.table = originalTable;
+      Object.defineProperty(process.stdout, "columns", {
+        configurable: true,
+        value: originalColumns,
+      });
+    }
+  });
+
+  it("marks under threshold tenure scores as provisional", async () => {
+    const { printRoomRank } = await import("../src/cli/room-manager");
+    const logs: string[] = [];
+    const originalLog = console.log;
+    const originalTable = console.table;
+    const originalColumns = process.stdout.columns;
+    Object.defineProperty(process.stdout, "columns", {
+      configurable: true,
+      value: 220,
+    });
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    console.table = (data: unknown) => {
+      logs.push(JSON.stringify(data));
+    };
+
+    const makeRank = (
+      subject: string,
+      tenureDays: number | null | undefined,
+      acceptanceScore: number,
+    ) => ({
+      groupJidRowId: 1,
+      subject,
+      totalMembers: 100,
+      nigerianCount: 90,
+      nigerianPercentage: 90,
+      newMembers: 10,
+      joinRatePerDay: 1,
+      newNigerianCount: 9,
+      newNigerianPercentage: 90,
+      uniqueInviteLinks: 0,
+      messagesPerDay: 5,
+      acceptanceScore,
+      tenureDays,
+    });
+
+    try {
+      printRoomRank(
+        { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
+        [
+          makeRank("ScoreEightUnknown", undefined, 8),
+          makeRank("ScoreSevenSettled", 7, 7),
+          makeRank("ScoreSixProvisional", 6.9, 6.9),
+          makeRank("ScoreThreeNull", null, 3),
+          makeRank("ScoreHalfProvisional", 0.5, 0.5),
+        ],
+        30,
+      );
+
+      let output = logs.join("\n");
+      expect(output).toContain("0.5*");
+      expect(output).toContain("6.9*");
+      expect(output).not.toContain("7.0*");
+      expect(output).not.toContain("8.0*");
+      expect(output).not.toContain("3.0*");
+      expect(output).toContain("* Provisional (<7d in group)");
+      expect(output.indexOf("ScoreEightUnknown")).toBeLessThan(
+        output.indexOf("ScoreSevenSettled"),
+      );
+      expect(output.indexOf("ScoreSevenSettled")).toBeLessThan(
+        output.indexOf("ScoreSixProvisional"),
+      );
+      expect(output.indexOf("ScoreSixProvisional")).toBeLessThan(
+        output.indexOf("ScoreThreeNull"),
+      );
+      expect(output.indexOf("ScoreThreeNull")).toBeLessThan(
+        output.indexOf("ScoreHalfProvisional"),
+      );
+
+      logs.length = 0;
+      printRoomRank(
+        { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
+        [
+          makeRank("WeekTwo", 2, 2),
+          makeRank("WeekThree", 3, 3),
+          makeRank("WeekFour", 4, 4),
+        ],
+        3,
+      );
+
+      output = logs.join("\n");
+      expect(output).toContain("2.0*");
+      expect(output).not.toContain("3.0*");
+      expect(output).not.toContain("4.0*");
+      expect(output).toContain("* Provisional (<3d in group)");
+
+      logs.length = 0;
+      printRoomRank(
+        { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
+        [makeRank("SettledOnly", 19, 5)],
+        30,
+      );
+
+      output = logs.join("\n");
+      expect(output).not.toContain("Provisional");
+      expect(output).not.toContain("5.0*");
     } finally {
       console.log = originalLog;
       console.table = originalTable;
