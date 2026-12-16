@@ -400,7 +400,7 @@ describe("Room Store and Management", () => {
     const testRoom = {
       id: "test-room-1",
       groupJidRowIds: [1270, 2738],
-      groupNames: ["GDGOC Dev Team", "GDGOC University of Uyo."],
+      groupNames: ["Dev Team Alpha", "Example University Devs"],
       targetList: "test-room-1.txt",
       createdAt: Date.now(),
       updatedAt: Date.now(),
