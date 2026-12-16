@@ -31,6 +31,7 @@ export interface SearchCheckboxConfig<Value> {
   choices: readonly SearchCheckboxChoice<Value>[];
   pageSize?: number;
   required?: boolean;
+  maxSelections?: number;
   validate?: (
     choices: ReadonlyArray<Value>,
   ) => boolean | string | Promise<boolean | string>;
@@ -42,7 +43,16 @@ export const searchCheckbox = createPrompt(
     config: SearchCheckboxConfig<Value>,
     done: (value: Value[]) => void,
   ) => {
-    const { pageSize = 15, required = false, validate = () => true } = config;
+    const {
+      pageSize = 15,
+      required = false,
+      validate = () => true,
+      maxSelections,
+    } = config;
+    const exceedsMaxSelections = (size: number): boolean =>
+      maxSelections !== undefined && size > maxSelections;
+    const maxSelectionsMessage = (): string =>
+      `You can select at most ${maxSelections} item${maxSelections === 1 ? "" : "s"}.`;
     const theme = makeTheme(config.theme);
     const [status, setStatus] = useState<"idle" | "done">("idle");
     const prefix = usePrefix({ status, theme });
@@ -120,6 +130,11 @@ export const searchCheckbox = createPrompt(
                 ? current.disabled
                 : "This item is disabled.",
             );
+          } else if (
+            !checkedSet.has(current.value) &&
+            exceedsMaxSelections(checkedSet.size + 1)
+          ) {
+            setError(maxSelectionsMessage());
           } else {
             const nextSet = new Set(checkedSet);
             if (nextSet.has(current.value)) {
@@ -149,7 +164,11 @@ export const searchCheckbox = createPrompt(
             nextSet.add(c.value);
           }
         }
-        setCheckedSet(nextSet);
+        if (exceedsMaxSelections(nextSet.size)) {
+          setError(maxSelectionsMessage());
+        } else {
+          setCheckedSet(nextSet);
+        }
       } else if ((key.ctrl && key.name === "c") || key.name === "tab") {
         // Toggle all groups in the active item's community/category
         const current = filteredChoices[active];
@@ -171,7 +190,11 @@ export const searchCheckbox = createPrompt(
               nextSet.add(c.value);
             }
           }
-          setCheckedSet(nextSet);
+          if (exceedsMaxSelections(nextSet.size)) {
+            setError(maxSelectionsMessage());
+          } else {
+            setCheckedSet(nextSet);
+          }
         }
       } else if (isBackspaceKey(key)) {
         if (searchTerm.length > 0) {
@@ -248,7 +271,9 @@ export const searchCheckbox = createPrompt(
       });
     }
 
-    const selectedBadge = pc.green(`[${checkedSet.size} selected]`);
+    const selectedBadge = pc.green(
+      `[${checkedSet.size}${maxSelections !== undefined ? `/${maxSelections}` : ""} selected]`,
+    );
 
     const searchDisplay = searchTerm
       ? `${pc.dim("Search:")} ${pc.bold(pc.yellow(searchTerm))}`

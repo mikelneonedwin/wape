@@ -4,3 +4,6 @@ export * from "./src/services/extractor";
 export * from "./src/services/file-manager";
 export * from "./src/services/phone";
 export * from "./src/services/wape-store";
+export * from "./src/services/ui-hierarchy";
+export * from "./src/services/phone-device";
+export * from "./src/services/phone-group-finder";
