@@ -1582,6 +1582,7 @@ export const MINIMUM_OBSERVATION_DAYS = 7;
 export interface RoomGroupRank {
   groupJidRowId: number;
   subject: string;
+  communityName?: string | null;
   totalMembers: number;
   identifiableMembers?: number;
   nigerianCount: number;
@@ -1605,6 +1606,7 @@ export async function rankRoomGroups(
   groups: {
     jidRowId: number;
     subject: string;
+    communityName?: string | null;
   }[],
   days = 30,
   nowMs = Date.now(),
@@ -2066,6 +2068,7 @@ export async function rankRoomGroups(
     return {
       groupJidRowId: group.jidRowId,
       subject: group.subject,
+      communityName: group.communityName ?? null,
       totalMembers: groupStats.totalMembers,
       identifiableMembers: groupStats.identifiableMembers,
       nigerianCount: groupStats.nigerianCount,

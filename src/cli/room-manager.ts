@@ -987,6 +987,61 @@ function normalizeRankGroupName(name: string): string {
     .trim();
 }
 
+/**
+ * The rank table and phone picker show a group's name in blue when it
+ * belongs to a community, and in white when it is a pure group chat, so
+ * the row colour alone says what is being ranked.
+ */
+function colorRankGroupName(
+  name: string,
+  communityName?: string | null,
+): string {
+  return communityName != null ? pc.blue(name) : pc.white(name);
+}
+
+/**
+ * The rank table and phone picker leave communities and provisional scores
+ * out by default, since a community group is not a plain chat and a score
+ * from under a week of observation is not settled. Each is brought back by
+ * its own flag.
+ */
+export function filterRoomRanks(
+  ranks: RoomGroupRank[],
+  options: {
+    days: number;
+    includeCommunities?: boolean;
+    includeProvisional?: boolean;
+  },
+): RoomGroupRank[] {
+  return ranks.filter((rank) => {
+    if (!options.includeCommunities && rank.communityName != null) return false;
+    if (!options.includeProvisional && isProvisionalRank(rank, options.days))
+      return false;
+    return true;
+  });
+}
+
+/**
+ * Explains an empty rank table when every ranked group was filtered out,
+ * naming only the flags that were not already passed.
+ */
+export function formatAllRanksHiddenMessage(options: {
+  roomId: string;
+  rankedCount: number;
+  includeCommunities?: boolean;
+  includeProvisional?: boolean;
+}): string {
+  const hiddenBy = [
+    options.includeCommunities ? null : "community groups",
+    options.includeProvisional ? null : "provisional scores",
+  ].filter((label): label is string => label !== null);
+  const flags = [
+    options.includeCommunities ? null : "--include-communities",
+    options.includeProvisional ? null : "--include-provisional",
+  ].filter((flag): flag is string => flag !== null);
+  return `No groups to rank in room '${options.roomId}': all ${options.rankedCount} are hidden because ${hiddenBy.join(" and ")} are left out by default. Pass ${flags.join(" or ")} to include them.`;
+}
+
 export function getProvisionalThresholdDays(days: number): number {
   return Math.min(MINIMUM_OBSERVATION_DAYS, Math.max(1, days));
 }
@@ -1068,7 +1123,10 @@ export function formatRankChoiceLabel(
         : tier === "yellow"
           ? "probation"
           : "leave";
-  const subject = normalizeRankGroupName(rank.subject);
+  const subject = colorRankGroupName(
+    normalizeRankGroupName(rank.subject),
+    rank.communityName,
+  );
   const provisionalSuffix = provisional ? pc.yellow(" · * provisional") : "";
   return `${position} ${subject} ${pc.dim(`· score ${score} (${tierWord}) · ${rank.totalMembers.toLocaleString()} members · ${rank.nigerianPercentage.toFixed(1)}% Nigerian`)}${provisionalSuffix}`;
 }
@@ -1106,14 +1164,17 @@ export function printRoomRank(
     const novelNums = rank.novelNigerianCount ?? rank.newNigerianCount;
     const novelLinks = rank.novelInviteLinks ?? rank.uniqueInviteLinks;
     return {
-      Group: normalizeRankGroupName(rank.subject),
-      "In Group": formatTenureDays(rank),
-      Members: rank.totalMembers,
-      Nigerian: `${rank.nigerianCount} (${rank.nigerianPercentage.toFixed(1)}%)`,
-      "New Nigerian": `${rank.newNigerianCount} (${rank.newNigerianPercentage.toFixed(1)}%)`,
-      "Novel (N/L)": `${novelNums} / ${novelLinks}`,
-      "Msgs/day": rank.messagesPerDay.toFixed(2),
-      Score: formatAcceptanceScore(rank.acceptanceScore, isProvisional(rank)),
+      rank,
+      cells: {
+        Group: normalizeRankGroupName(rank.subject),
+        "In Group": formatTenureDays(rank),
+        Members: rank.totalMembers,
+        Nigerian: `${rank.nigerianCount} (${rank.nigerianPercentage.toFixed(1)}%)`,
+        "New Nigerian": `${rank.newNigerianCount} (${rank.newNigerianPercentage.toFixed(1)}%)`,
+        "Novel (N/L)": `${novelNums} / ${novelLinks}`,
+        "Msgs/day": rank.messagesPerDay.toFixed(2),
+        Score: formatAcceptanceScore(rank.acceptanceScore, isProvisional(rank)),
+      },
     };
   });
   const width = process.stdout.columns ?? 80;
@@ -1128,17 +1189,24 @@ export function printRoomRank(
         total +
         Math.max(
           column.length,
-          ...rows.map((row) =>
-            cellWidth(String(row[column as keyof typeof row] ?? "")),
+          ...rows.map(({ cells }) =>
+            cellWidth(String(cells[column as keyof typeof cells] ?? "")),
           ),
         ),
       0,
     );
   const indexWidth = String(rows.length - 1).length;
   const bordersAndPadding = 4 * (columns.length + 1) + 1;
+  // Colour escape codes count towards console.table's raw cell width even
+  // though they take no space on screen, so reserve the widest hidden width
+  // of the colours used.
+  const groupColorOverhead = Math.max(
+    colorRankGroupName("", "community").length,
+    colorRankGroupName("", null).length,
+  );
   const groupWidth = Math.max(
     8,
-    width - fixedWidth - indexWidth - bordersAndPadding,
+    width - fixedWidth - indexWidth - bordersAndPadding - groupColorOverhead,
   );
   const truncate = (name: string) => {
     const chars = Array.from(name);
@@ -1147,7 +1215,12 @@ export function printRoomRank(
       : `${chars.slice(0, Math.max(1, groupWidth - 1)).join("")}…`;
   };
 
-  console.table(rows.map((row) => ({ ...row, Group: truncate(row.Group) })));
+  console.table(
+    rows.map(({ rank, cells }) => ({
+      ...cells,
+      Group: colorRankGroupName(truncate(cells.Group), rank.communityName),
+    })),
+  );
 
   if (sortedRanks.some(isProvisional)) {
     console.log(
