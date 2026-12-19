@@ -48,6 +48,13 @@ export interface IgnoredGroup {
   ignoredAt: number;
 }
 
+export interface RoomRankIgnore {
+  roomId: string;
+  jid: string;
+  label: string;
+  ignoredAt: number;
+}
+
 export interface ContactProvenanceSource {
   sourceType: string;
   sourceLabel: string;
@@ -274,6 +281,14 @@ function initWapeDbSchema(db: Database): void {
       subject TEXT NOT NULL,
       community_name TEXT,
       ignored_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS room_rank_group_ignores (
+      room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+      jid TEXT NOT NULL,
+      label TEXT NOT NULL,
+      ignored_at INTEGER NOT NULL,
+      PRIMARY KEY (room_id, jid)
     );
 
     CREATE TABLE IF NOT EXISTS noted_comparisons (
@@ -2425,10 +2440,17 @@ export function renameRoomId(
       cleanOldId,
     ]);
 
-    // 3. Delete old room
+    // 3. Carry the room's rank ignores over to the new id before the old
+    // room row is deleted and the cascade would drop them.
+    db.run(`UPDATE room_rank_group_ignores SET room_id = ? WHERE room_id = ?`, [
+      cleanNewId,
+      cleanOldId,
+    ]);
+
+    // 4. Delete old room
     db.run(`DELETE FROM rooms WHERE id = ?`, [cleanOldId]);
 
-    // 4. Check if a list with oldId name exists in DB
+    // 5. Check if a list with oldId name exists in DB
     const oldList = db
       .query(`SELECT id FROM lists WHERE name = ?`)
       .get(cleanOldId) as { id: number } | null;
@@ -2977,6 +2999,94 @@ export function removeIgnoredGroups(jidsToRemove: string[]): {
     removedCount,
     totalCount: allGroups.length,
   };
+}
+
+/**
+ * Room Rank Ignores API
+ *
+ * Per-room ignores for the rank table and the phone locate picker, keyed by
+ * WhatsApp JID so a group stays ignored even after it leaves and rejoins
+ * the room.
+ */
+const normalizeRoomRankIgnoreJid = (jid: string): string =>
+  jid.trim().toLowerCase();
+
+export function getRoomRankIgnores(roomId: string): RoomRankIgnore[] {
+  const db = getWapeDb();
+  const rows = db
+    .query(
+      `SELECT room_id, jid, label, ignored_at FROM room_rank_group_ignores WHERE room_id = ? ORDER BY label ASC`,
+    )
+    .all(normalizeRoomRankIgnoreJid(roomId)) as {
+    room_id: string;
+    jid: string;
+    label: string;
+    ignored_at: number;
+  }[];
+
+  return rows.map((row) => ({
+    roomId: row.room_id,
+    jid: row.jid,
+    label: row.label,
+    ignoredAt: row.ignored_at,
+  }));
+}
+
+export interface RoomRankIgnoreUpdate {
+  addedCount: number;
+  removedCount: number;
+  totalCount: number;
+}
+
+export function setRoomRankIgnores(options: {
+  roomId: string;
+  entries: { jid: string; label: string }[];
+}): RoomRankIgnoreUpdate {
+  const db = getWapeDb();
+  const roomId = normalizeRoomRankIgnoreJid(options.roomId);
+  const existing = new Map(
+    getRoomRankIgnores(roomId).map((entry) => [entry.jid, entry]),
+  );
+  const next = new Map<string, { jid: string; label: string }>();
+  for (const entry of options.entries) {
+    const jid = normalizeRoomRankIgnoreJid(entry.jid);
+    if (!jid) continue;
+    next.set(jid, {
+      jid,
+      label: entry.label.trim() || entry.jid.trim() || jid,
+    });
+  }
+
+  let addedCount = 0;
+  let removedCount = 0;
+  const now = Date.now();
+  db.transaction(() => {
+    for (const jid of existing.keys()) {
+      if (next.has(jid)) continue;
+      db.run(
+        `DELETE FROM room_rank_group_ignores WHERE room_id = ? AND jid = ?`,
+        [roomId, jid],
+      );
+      removedCount++;
+    }
+    for (const entry of next.values()) {
+      const previous = existing.get(entry.jid);
+      if (!previous) {
+        db.run(
+          `INSERT INTO room_rank_group_ignores (room_id, jid, label, ignored_at) VALUES (?, ?, ?, ?)`,
+          [roomId, entry.jid, entry.label, now],
+        );
+        addedCount++;
+      } else if (previous.label !== entry.label) {
+        db.run(
+          `UPDATE room_rank_group_ignores SET label = ? WHERE room_id = ? AND jid = ?`,
+          [entry.label, roomId, entry.jid],
+        );
+      }
+    }
+  })();
+
+  return { addedCount, removedCount, totalCount: next.size };
 }
 
 /**

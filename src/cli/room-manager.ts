@@ -1026,6 +1026,27 @@ export function filterRoomRanks(
 }
 
 /**
+ * Splits ranked groups into the ones this room still ranks and the ones its
+ * saved rank ignores hide. Ignores match on JID, so they survive a group
+ * being renamed.
+ */
+export function partitionRoomRanksByIgnores(options: {
+  ranks: RoomGroupRank[];
+  ignoredGroupJids: Set<string>;
+  jidStringByRowId: Map<number, string>;
+}): { kept: RoomGroupRank[]; ignored: RoomGroupRank[] } {
+  const { ranks, ignoredGroupJids, jidStringByRowId } = options;
+  const kept: RoomGroupRank[] = [];
+  const ignored: RoomGroupRank[] = [];
+  for (const rank of ranks) {
+    const jid = jidStringByRowId.get(rank.groupJidRowId)?.trim().toLowerCase();
+    const isIgnored = jid !== undefined && ignoredGroupJids.has(jid);
+    (isIgnored ? ignored : kept).push(rank);
+  }
+  return { kept, ignored };
+}
+
+/**
  * Explains an empty rank table when every ranked group was filtered out,
  * naming only the flags that were not already passed.
  */

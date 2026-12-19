@@ -3,13 +3,18 @@ import {
   collapseCommunityGroups,
   resolveRoomGroups,
   type GroupSummary,
+  type RoomGroupRank,
 } from "../services/extractor";
 import {
   addIgnoredGroups,
   getIgnoredGroups,
   getIgnoredJidSet,
+  getRoomRankIgnores,
   getRooms,
   removeIgnoredGroups,
+  setRoomRankIgnores,
+  type Room,
+  type RoomRankIgnoreUpdate,
 } from "../services/wape-store";
 import { formatGroupLabel } from "./room-manager";
 import { searchCheckbox } from "./prompt";
@@ -165,6 +170,109 @@ export async function unignoreGroupsInteractive(
       `\n✅ Unignored ${removedCount} group(s) (${totalCount} ignored groups remaining).\n`,
     ),
   );
+}
+
+function printRoomRankIgnoreChange(
+  roomId: string,
+  result: RoomRankIgnoreUpdate,
+): void {
+  const changes = [
+    result.addedCount > 0 ? `+${result.addedCount}` : null,
+    result.removedCount > 0 ? `-${result.removedCount}` : null,
+  ].filter((part): part is string => part !== null);
+  const changeText =
+    changes.length > 0 ? ` (${changes.join(" ")})` : " (no change)";
+  console.log(
+    pc.green(
+      `\n✅ Room '${roomId}' rank ignores saved${changeText}: ${result.totalCount} group${result.totalCount === 1 ? "" : "s"} ignored.\n`,
+    ),
+  );
+}
+
+/**
+ * Opens the room rank ignore picker. Every group currently in the room is
+ * listed with the ones already ignored pre-checked, so unchecking restores
+ * a group, and the picker's tab shortcut still toggles a whole community at
+ * once. Stored ignores whose group is no longer in the room are listed too,
+ * so they can still be cleared.
+ */
+export async function manageRoomRankIgnores(options: {
+  room: Room;
+  groups: GroupSummary[];
+  ranks?: RoomGroupRank[];
+}): Promise<boolean> {
+  const { room, groups } = options;
+  const existingIgnores = getRoomRankIgnores(room.id);
+  const ignoredJids = new Set(existingIgnores.map((ignore) => ignore.jid));
+  const rankByJidRowId = new Map(
+    (options.ranks ?? []).map((rank) => [rank.groupJidRowId, rank]),
+  );
+  const choices = new Map<
+    string,
+    {
+      name: string;
+      value: string;
+      checked: boolean;
+      category: string;
+    }
+  >();
+  const labels = new Map<string, string>();
+
+  for (const group of groups) {
+    const key = group.jidString.trim().toLowerCase();
+    const rank = rankByJidRowId.get(group.jidRowId);
+    const scoreSuffix = rank
+      ? ` ${pc.dim(`· score ${rank.acceptanceScore.toFixed(1)}`)}`
+      : "";
+    choices.set(key, {
+      name: `${formatGroupLabel(group)}${scoreSuffix}`,
+      value: key,
+      checked: ignoredJids.has(key),
+      category: group.communityName ?? "Standalone Groups",
+    });
+    labels.set(key, group.subject);
+  }
+
+  for (const ignore of existingIgnores) {
+    if (choices.has(ignore.jid)) continue;
+    choices.set(ignore.jid, {
+      name: `${pc.dim("[Stored]")} ${ignore.label} ${pc.dim(`(JID: ${ignore.jid})`)}`,
+      value: ignore.jid,
+      checked: true,
+      category: "Not in this room",
+    });
+    labels.set(ignore.jid, ignore.label);
+  }
+
+  if (choices.size === 0) {
+    console.log(pc.yellow("\nNo groups in this room to ignore.\n"));
+    return true;
+  }
+
+  let selected: string[];
+  try {
+    selected = await searchCheckbox<string>({
+      message: `Groups ignored in room '${room.id}' ranking (Space toggles, Enter saves):`,
+      pageSize: 16,
+      choices: Array.from(choices.values()),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "ExitPromptError") {
+      console.log(pc.yellow("\nNo changes made.\n"));
+      return false;
+    }
+    throw error;
+  }
+
+  const result = setRoomRankIgnores({
+    roomId: room.id,
+    entries: selected.map((jid) => ({
+      jid,
+      label: labels.get(jid) ?? jid,
+    })),
+  });
+  printRoomRankIgnoreChange(room.id, result);
+  return true;
 }
 
 export function printIgnoredGroups(groups?: GroupSummary[]): void {

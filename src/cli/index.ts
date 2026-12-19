@@ -54,6 +54,7 @@ import {
   formatProvenanceGroupItem,
   formatExtractedLinkGroups,
   joinLinesInChunks,
+  partitionRoomRanksByIgnores,
   printContactSourceReport,
   printGroupLookupResults,
   printGroups,
@@ -68,6 +69,7 @@ import { runRankPhoneLocator } from "./phone-locator";
 import { resolveAdbDevice } from "../services/phone-device";
 import {
   ignoreGroupsInteractive,
+  manageRoomRankIgnores,
   printIgnoredGroups,
   unignoreGroupsInteractive,
 } from "./ignore-manager";
@@ -92,6 +94,7 @@ import {
   getIgnoredGroups,
   getIgnoredJidSet,
   getRoomById,
+  getRoomRankIgnores,
   getRooms,
   getSavedLinks,
   getSavedLinksFile,
@@ -2094,6 +2097,10 @@ roomCmd
     "Include groups with a provisional score (tenure under 7 days, or under --days when --days is smaller; left out by default)",
   )
   .option(
+    "--ignore",
+    "Interactively pick groups to leave out of this room's rank table and phone picker (current ignores are pre-checked, so unchecking restores them)",
+  )
+  .option(
     "--relocate",
     "After each sweep, return to the picker to check more groups instead of exiting. Groups already located on the phone are disabled in later pickers",
   )
@@ -2111,6 +2118,7 @@ roomCmd
         relocate?: boolean;
         includeCommunities?: boolean;
         includeProvisional?: boolean;
+        ignore?: boolean;
       },
     ) => {
       try {
@@ -2181,6 +2189,17 @@ roomCmd
         }
         const sortOrder: "asc" | "desc" = requestedSortOrder;
 
+        const interactiveTerminal =
+          Boolean(process.stdout.isTTY) && Boolean(process.stdin.isTTY);
+        if (options?.ignore && !interactiveTerminal) {
+          console.error(
+            pc.red(
+              "\n❌ Error: --ignore needs an interactive terminal so you can pick what to ignore.\n",
+            ),
+          );
+          process.exit(1);
+        }
+
         const { db, groups } = await loadDbAndGroups(
           options?.backup,
           options?.key,
@@ -2238,31 +2257,66 @@ roomCmd
         const ranks = await rankRoomGroups(db, rankGroups, days, nowMs, {
           noveltyByGroup,
         });
-        const visibleRanks = filterRoomRanks(ranks, {
+        if (options?.ignore) {
+          const saved = await manageRoomRankIgnores({
+            room,
+            groups: roomGroups,
+            ranks,
+          });
+          if (!saved) return;
+        }
+        const roomRankIgnores = getRoomRankIgnores(room.id);
+        const { kept: ranksAfterIgnores, ignored: ignoredRanks } =
+          partitionRoomRanksByIgnores({
+            ranks,
+            ignoredGroupJids: new Set(
+              roomRankIgnores.map((entry) => entry.jid),
+            ),
+            jidStringByRowId: new Map(
+              roomGroups.map((group) => [group.jidRowId, group.jidString]),
+            ),
+          });
+        const formatIgnoredNote = (count: number): string =>
+          `${count} group${count === 1 ? "" : "s"} hidden by this room's rank ignores. Run --ignore to change them.`;
+        const visibleRanks = filterRoomRanks(ranksAfterIgnores, {
           days,
           includeCommunities: options?.includeCommunities,
           includeProvisional: options?.includeProvisional,
         });
         if (visibleRanks.length === 0 && ranks.length > 0) {
-          console.log(
-            pc.yellow(
-              `\n${formatAllRanksHiddenMessage({
-                roomId: room.id,
-                rankedCount: ranks.length,
-                includeCommunities: options?.includeCommunities,
-                includeProvisional: options?.includeProvisional,
-              })}\n`,
-            ),
-          );
+          if (ranksAfterIgnores.length === 0) {
+            console.log(
+              pc.yellow(
+                `\nNo groups to rank in room '${room.id}': all ${ranks.length} ranked group${ranks.length === 1 ? " is" : "s are"} ignored for this room. Run --ignore to restore them.\n`,
+              ),
+            );
+          } else {
+            if (ignoredRanks.length > 0) {
+              console.log(
+                pc.dim(`\n${formatIgnoredNote(ignoredRanks.length)}`),
+              );
+            }
+            console.log(
+              pc.yellow(
+                `\n${formatAllRanksHiddenMessage({
+                  roomId: room.id,
+                  rankedCount: ranksAfterIgnores.length,
+                  includeCommunities: options?.includeCommunities,
+                  includeProvisional: options?.includeProvisional,
+                })}\n`,
+              ),
+            );
+          }
           return;
+        }
+        if (ignoredRanks.length > 0 && ranksAfterIgnores.length > 0) {
+          console.log(pc.dim(`\n${formatIgnoredNote(ignoredRanks.length)}`));
         }
         printRoomRank(room, visibleRanks, days, { sortBy, sortOrder });
 
         const locateRequested =
           options?.locate === true || options?.relocate === true;
         const locateDisabled = options?.locate === false;
-        const interactiveTerminal =
-          Boolean(process.stdout.isTTY) && Boolean(process.stdin.isTTY);
         const wanted =
           !locateDisabled && visibleRanks.length > 0 && locateRequested;
 
@@ -5220,6 +5274,7 @@ function printSyncReceivedCounts(
     ["roomGroups", "Room groups"],
     ["savedLinks", "Saved links"],
     ["ignoredGroups", "Ignored groups"],
+    ["roomRankIgnores", "Room rank ignores"],
     ["notedComparisons", "Noted comparisons"],
     ["notedComparisonContacts", "Comparison contacts"],
     ["configFields", "Config fields"],
