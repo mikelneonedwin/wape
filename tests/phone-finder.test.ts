@@ -9,6 +9,7 @@ import {
   type ScrollDirection,
 } from "../src/services/phone-device";
 import {
+  buildRankPickerChoices,
   MAX_HIGHLIGHTED_GROUPS_PER_PASS,
   runRankPhoneLocator,
   sortRanksForPhonePicker,
@@ -743,6 +744,25 @@ describe("rank phone picker ladder", () => {
     expect(settled).not.toContain("6.9*");
   });
 
+  it("disables groups an earlier pass already located in the picker", () => {
+    const stripAnsi = (value: string) =>
+      value.replace(
+        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
+        "",
+      );
+    const choices = buildRankPickerChoices({
+      ranks: [
+        makeRank("Fresh Group", 2, 30, 1),
+        makeRank("Located Group", 4, 30, 2),
+      ],
+      locatedGroupIds: new Set(["2"]),
+      days: 30,
+    });
+    expect(choices[0]?.disabled).toBeUndefined();
+    expect(choices[1]?.disabled).toBe("Already located");
+    expect(stripAnsi(choices[1]?.name ?? "")).toContain("already located");
+  });
+
   const runPassWithPicks = async (options: {
     batches: number[][];
     highlightedFor: (targetName: string) => boolean;
@@ -841,7 +861,8 @@ describe("rank phone picker ladder", () => {
     expect(logs).toContain("Highlighted 10 groups this sweep:");
     expect(logs).toContain("#10 Group 10");
     expect(logs).toContain("Highlight limit reached");
-    expect(logs).toContain("10 of 10 highlights used");
+    expect(logs).toContain("10 groups brought onto your phone screen");
+    expect(logs).toContain("10 highlighted");
   });
 
   it("does not spend the allowance on duplicates or failed highlights", async () => {
@@ -852,7 +873,8 @@ describe("rank phone picker ladder", () => {
     expect(presses).toBe(3);
     expect(logs).toContain("#2");
     expect(logs).toContain("highlight did not take");
-    expect(logs).toContain("2 of 10 highlights used");
+    expect(logs).toContain("3 groups brought onto your phone screen");
+    expect(logs).toContain("2 highlighted");
   });
 
   it("exits without seeking when nothing is checked", async () => {
@@ -861,10 +883,11 @@ describe("rank phone picker ladder", () => {
       highlightedFor: () => true,
     });
     expect(presses).toBe(0);
-    expect(logs).toContain("0 of 10 highlights used");
+    expect(logs).toContain("0 groups brought onto your phone screen");
+    expect(logs).toContain("0 highlighted");
   });
 
-  it("with relocate, picks more groups in later sweeps but never the same group twice", async () => {
+  it("with relocate, picks more groups in later sweeps but never the same located group twice", async () => {
     const { presses, logs } = await runPassWithPicks({
       batches: [[0, 1], [0, 2], [1, 3], []],
       highlightedFor: () => true,
@@ -872,6 +895,22 @@ describe("rank phone picker ladder", () => {
     });
     expect(presses).toBe(4);
     expect(logs.split('Highlighted "Group 1"')).toHaveLength(2);
-    expect(logs).toContain("4 of 10 highlights used");
+    expect(logs).toContain("4 groups brought onto your phone screen");
+    expect(logs).toContain("across 3 passes");
+    expect(logs).toContain("4 highlighted");
+  });
+
+  it("with relocate, keeps picking after a pass that used all ten highlights", async () => {
+    const { presses, logs } = await runPassWithPicks({
+      batches: [[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [10, 11], []],
+      highlightedFor: () => true,
+      relocate: true,
+    });
+    expect(presses).toBe(12);
+    expect(logs.split("Sweeping your phone once")).toHaveLength(3);
+    expect(logs).toContain("Highlight limit reached");
+    expect(logs).toContain("12 groups brought onto your phone screen");
+    expect(logs).toContain("across 2 passes");
+    expect(logs).toContain("12 highlighted");
   });
 });
