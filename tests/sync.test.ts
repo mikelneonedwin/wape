@@ -15,6 +15,7 @@ import {
   getIgnoredGroups,
   getNotedComparison,
   getRoomById,
+  getRoomRankIgnores,
   getSavedLinks,
   recordScanProvenance,
   saveAppConfig,
@@ -23,6 +24,7 @@ import {
   saveLinks,
   saveNotedComparison,
   saveRoom,
+  setRoomRankIgnores,
 } from "../src/services/wape-store";
 
 let homeDir = "";
@@ -135,6 +137,50 @@ describe("wape sync snapshots", () => {
       expect(getContactsFromList("beta").has("+2348099998888")).toBe(true);
       expect(getRoomById("room-b")?.groupNames).toEqual(["Group B"]);
       expect(getAppConfig().backupPath).toBe("/backups/a.crypt15");
+    } finally {
+      useHome(dirA);
+      rmSync(dirB, { recursive: true, force: true });
+    }
+  });
+
+  it("merges room rank ignores across devices", () => {
+    const dirA = homeDir;
+    const dirB = mkdtempSync(join(tmpdir(), "wape-sync-test-b-"));
+
+    try {
+      useHome(dirA);
+      saveRoom({
+        id: "room-a",
+        groupIds: ["111@g.us"],
+        groupNames: ["Group A"],
+        createdAt: 1000,
+        updatedAt: 2000,
+      });
+      setRoomRankIgnores({
+        roomId: "room-a",
+        entries: [{ jid: "111@g.us", label: "Group A" }],
+      });
+      const snapshotA = createSyncSnapshot();
+
+      useHome(dirB);
+      saveRoom({
+        id: "room-b",
+        groupIds: ["222@g.us"],
+        groupNames: ["Group B"],
+        createdAt: 1000,
+        updatedAt: 2000,
+      });
+
+      const result = applySyncSnapshot(snapshotA);
+      expect(result.received.rooms).toBe(1);
+      expect(result.received.roomRankIgnores).toBe(1);
+      expect(getRoomRankIgnores("room-a").map((entry) => entry.jid)).toEqual([
+        "111@g.us",
+      ]);
+
+      const secondApply = applySyncSnapshot(snapshotA);
+      expect(secondApply.received.roomRankIgnores).toBe(0);
+      expect(secondApply.totalReceived).toBe(0);
     } finally {
       useHome(dirA);
       rmSync(dirB, { recursive: true, force: true });

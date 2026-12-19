@@ -97,6 +97,13 @@ export interface SyncIgnoredGroupRecord {
   ignoredAt: number;
 }
 
+export interface SyncRoomRankIgnoreRecord {
+  roomId: string;
+  jid: string;
+  label: string;
+  ignoredAt: number;
+}
+
 export interface SyncNotedComparisonRecord {
   targetsKey: string;
   notedAt: number;
@@ -118,6 +125,7 @@ export interface SyncDatabaseSnapshot {
   roomGroups: SyncRoomGroupRecord[];
   savedLinks: SyncSavedLinkRecord[];
   ignoredGroups: SyncIgnoredGroupRecord[];
+  roomRankIgnores: SyncRoomRankIgnoreRecord[];
   notedComparisons: SyncNotedComparisonRecord[];
   notedComparisonContacts: SyncNotedComparisonContactRecord[];
 }
@@ -152,6 +160,7 @@ export interface SyncReceivedCounts {
   roomGroups: number;
   savedLinks: number;
   ignoredGroups: number;
+  roomRankIgnores: number;
   notedComparisons: number;
   notedComparisonContacts: number;
   configFields: number;
@@ -438,6 +447,17 @@ export function createSyncSnapshot(): SyncSnapshot {
     ignored_at: number;
   }[];
 
+  const roomRankIgnores = db
+    .query(
+      `SELECT room_id, jid, label, ignored_at FROM room_rank_group_ignores ORDER BY room_id ASC, jid ASC`,
+    )
+    .all() as {
+    room_id: string;
+    jid: string;
+    label: string;
+    ignored_at: number;
+  }[];
+
   const notedComparisons = db
     .query(
       `SELECT targets_key, noted_at FROM noted_comparisons ORDER BY targets_key ASC`,
@@ -521,6 +541,12 @@ export function createSyncSnapshot(): SyncSnapshot {
         communityName: row.community_name,
         ignoredAt: row.ignored_at,
       })),
+      roomRankIgnores: roomRankIgnores.map((row) => ({
+        roomId: row.room_id,
+        jid: row.jid,
+        label: row.label,
+        ignoredAt: row.ignored_at,
+      })),
       notedComparisons: notedComparisons.map((row) => ({
         targetsKey: toPortableComparisonKey(row.targets_key),
         notedAt: row.noted_at,
@@ -553,6 +579,7 @@ function emptyReceivedCounts(): SyncReceivedCounts {
     roomGroups: 0,
     savedLinks: 0,
     ignoredGroups: 0,
+    roomRankIgnores: 0,
     notedComparisons: 0,
     notedComparisonContacts: 0,
     configFields: 0,
@@ -1156,6 +1183,23 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
         updateRoomGroup.run(groupName, sortOrder, existing.id);
         received.roomGroups++;
       }
+    }
+
+    const insertRoomRankIgnore = db.prepare(
+      `INSERT OR IGNORE INTO room_rank_group_ignores (room_id, jid, label, ignored_at) VALUES (?, ?, ?, ?)`,
+    );
+    for (const item of incomingDb.roomRankIgnores ?? []) {
+      const roomId = String(item.roomId ?? "")
+        .trim()
+        .toLowerCase();
+      const jid = String(item.jid ?? "")
+        .trim()
+        .toLowerCase();
+      if (!roomId || !jid || !roomState.has(roomId)) continue;
+      const label = String(item.label ?? jid).trim() || jid;
+      const ignoredAt = Number(item.ignoredAt) || now;
+      const result = insertRoomRankIgnore.run(roomId, jid, label, ignoredAt);
+      if (result.changes > 0) received.roomRankIgnores++;
     }
 
     const insertSavedLink = db.prepare(
