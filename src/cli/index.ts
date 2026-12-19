@@ -2083,7 +2083,7 @@ roomCmd
   )
   .option(
     "--relocate",
-    "After each sweep, return to the picker to check more groups instead of exiting. Groups already picked in this run are disabled in later pickers",
+    "After each sweep, return to the picker to check more groups instead of exiting. Groups already located on the phone are disabled in later pickers",
   )
   .action(
     async (
