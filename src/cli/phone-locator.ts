@@ -18,8 +18,9 @@ import {
 import { searchCheckbox } from "./prompt";
 
 /**
- * Hard cap on distinct groups highlighted in one picker pass. Reaching it
- * ends the pass, and running the command again starts a fresh pass.
+ * Hard cap on distinct groups highlighted in a single picker pass. Every
+ * sweep highlights at most this many groups, including each pass of a
+ * --relocate run.
  */
 export const MAX_HIGHLIGHTED_GROUPS_PER_PASS = 10;
 
@@ -74,6 +75,29 @@ export function sortRanksForPhonePicker(
 }
 
 /**
+ * Builds the locate picker choices, disabling every group that an earlier
+ * pass already located on the phone so it cannot be picked twice in one
+ * run.
+ */
+export function buildRankPickerChoices(options: {
+  ranks: RoomGroupRank[];
+  locatedGroupIds: Set<string>;
+  days: number;
+}): { name: string; value: number; disabled?: string }[] {
+  return options.ranks.map((rank, index) => {
+    const alreadyLocated = options.locatedGroupIds.has(
+      String(rank.groupJidRowId),
+    );
+    const label = formatRankChoiceLabel(rank, index, options.days);
+    return {
+      name: alreadyLocated ? `${label}${pc.dim(" · already located")}` : label,
+      value: index,
+      disabled: alreadyLocated ? "Already located" : undefined,
+    };
+  });
+}
+
+/**
  * The interactive half of `wape rooms rank --locate`. The user walks the
  * ladder from the lowest score upward with the arrow keys, types to filter
  * it, and checks the groups they want with Space before pressing Enter.
@@ -86,12 +110,14 @@ export function sortRanksForPhonePicker(
  * is one pass: one preselection, one sweep, the report, and then the
  * command exits without reprompting. With relocate enabled the picker
  * returns for another preselection after each sweep instead, until the
- * highlight cap is reached or the user finishes with an empty selection,
- * and groups picked in an earlier sweep are disabled in later pickers so
- * no group is picked twice in one run. The pass can highlight at most ten
- * distinct groups, and only groups that were actually highlighted count
- * towards that cap, so a group that was not found or whose highlight did
- * not take does not burn one of the ten.
+ * user finishes with an empty selection or every remaining group has
+ * already been located. Each pass can highlight up to ten groups, and
+ * groups located on the phone in an earlier pass are disabled in later
+ * pickers so no located group is picked twice in one run. Only groups
+ * that were actually found on the phone count as located, so a group
+ * that was not found or whose sweep was cut short stays pickable for a
+ * later pass, and only groups that were actually highlighted count
+ * towards a pass's ten.
  */
 export async function runRankPhoneLocator(options: {
   room: Room;
@@ -109,13 +135,13 @@ export async function runRankPhoneLocator(options: {
   const provisionalCount = pickerRanks.filter((rank) =>
     isProvisionalRank(rank, days),
   ).length;
-  let locatedCount = 0;
-  const highlightedGroupIds = new Set<number>();
-  const pickedGroupIds = new Set<number>();
+  let highlightedCount = 0;
+  let passCount = 0;
+  const locatedGroupIds = new Set<string>();
 
   console.log(
     pc.cyan(
-      `\n📱 Phone locating is on for room '${room.id}'. Check up to ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} groups below with Space, then press Enter and wape will sweep your chat list once, highlighting each checked group the moment it appears on screen. The ladder runs from the lowest acceptance score upward, so the groups most likely worth leaving are at the top. This pass can highlight at most ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} distinct groups in total. After the sweep and its report the command exits without asking again, so check everything you want before pressing Enter, unless you passed --relocate, which brings you back here for more groups after each sweep with already picked groups disabled. Press Enter with nothing checked, or Ctrl+C in the picker, to exit without seeking.\n`,
+      `\n📱 Phone locating is on for room '${room.id}'. Check up to ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} groups below with Space, then press Enter and wape will sweep your chat list once, highlighting each checked group the moment it appears on screen. The ladder runs from the lowest acceptance score upward, so the groups most likely worth leaving are at the top. Each pass can highlight at most ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} distinct groups. After the sweep and its report the command exits without asking again, so check everything you want before pressing Enter, unless you passed --relocate, which brings you back here for more groups after each sweep with already located groups disabled. Press Enter with nothing checked, or Ctrl+C in the picker, to exit without seeking.\n`,
     ),
   );
   if (provisionalCount > 0) {
@@ -134,23 +160,17 @@ export async function runRankPhoneLocator(options: {
     }
     try {
       const selected = await searchCheckbox<number>({
-        message: `Select up to ${maxSelections} groups to seek and highlight (${highlightedGroupIds.size}/${MAX_HIGHLIGHTED_GROUPS_PER_PASS} highlighted, lowest score first):`,
+        message: `Select up to ${maxSelections} groups to seek and highlight (${locatedGroupIds.size} already located, lowest score first):`,
         pageSize: 15,
         required: false,
         maxSelections,
         validate: (values) =>
           values.length <= maxSelections ||
           `Select at most ${maxSelections} groups in this pass.`,
-        choices: pickerRanks.map((rank, index) => {
-          const alreadyPicked = pickedGroupIds.has(rank.groupJidRowId);
-          const label = formatRankChoiceLabel(rank, index, days);
-          return {
-            name: alreadyPicked
-              ? `${label}${pc.dim(" · already picked")}`
-              : label,
-            value: index,
-            disabled: alreadyPicked ? "Already picked in this pass" : undefined,
-          };
+        choices: buildRankPickerChoices({
+          ranks: pickerRanks,
+          locatedGroupIds,
+          days,
         }),
       });
       return selected.length > 0 ? selected : null;
@@ -163,22 +183,15 @@ export async function runRankPhoneLocator(options: {
   };
 
   while (true) {
-    const remainingAllowance =
-      MAX_HIGHLIGHTED_GROUPS_PER_PASS - highlightedGroupIds.size;
-    if (remainingAllowance <= 0) break;
-
-    const pickedIndices = await pickNextBatch(remainingAllowance);
+    const pickedIndices = await pickNextBatch(MAX_HIGHLIGHTED_GROUPS_PER_PASS);
     if (!pickedIndices || pickedIndices.length === 0) break;
 
     const batchRanks = [...new Set(pickedIndices)]
       .sort((a, b) => a - b)
       .map((index) => pickerRanks[index])
       .filter((rank): rank is RoomGroupRank => Boolean(rank))
-      .filter((rank) => !pickedGroupIds.has(rank.groupJidRowId));
-    if (batchRanks.length === 0) continue;
-    for (const rank of batchRanks) {
-      pickedGroupIds.add(rank.groupJidRowId);
-    }
+      .filter((rank) => !locatedGroupIds.has(String(rank.groupJidRowId)));
+    if (batchRanks.length === 0) break;
 
     const positionFor = (rank: RoomGroupRank): string =>
       formatRankPosition(rank, pickerRanks.indexOf(rank), days);
@@ -198,7 +211,7 @@ export async function runRankPhoneLocator(options: {
           name: rank.subject,
         })),
         driver,
-        maxHighlights: remainingAllowance,
+        maxHighlights: MAX_HIGHLIGHTED_GROUPS_PER_PASS,
         onProgress: (event) => {
           if (event.type === "target-highlighted") {
             reporter.clear();
@@ -239,6 +252,7 @@ export async function runRankPhoneLocator(options: {
     }
     reporter.clear();
 
+    passCount += 1;
     let batchHighlightedCount = 0;
     for (const result of batchResult.results) {
       const resultRank = batchRanks.find(
@@ -246,10 +260,10 @@ export async function runRankPhoneLocator(options: {
       );
       const positionPrefix = resultRank ? `${positionFor(resultRank)} ` : "";
       if (result.status === "found") {
-        locatedCount += 1;
+        locatedGroupIds.add(result.id);
         if (result.highlighted) {
           batchHighlightedCount += 1;
-          highlightedGroupIds.add(Number(result.id));
+          highlightedCount += 1;
         } else {
           console.log(
             `${positionPrefix}${pc.yellow(
@@ -307,21 +321,30 @@ export async function runRankPhoneLocator(options: {
       );
     }
 
-    if (highlightedGroupIds.size >= MAX_HIGHLIGHTED_GROUPS_PER_PASS) {
+    if (batchHighlightedCount >= MAX_HIGHLIGHTED_GROUPS_PER_PASS) {
+      const nextStep = !options.relocate
+        ? "Run the command again when you want another pass."
+        : locatedGroupIds.size >= pickerRanks.length
+          ? "Every group has been located, so this run is done."
+          : "Pick more groups below for another pass, or press Enter with nothing checked to finish.";
       console.log(
         pc.yellow(
-          `\n🛑 Highlight limit reached: ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} groups highlighted in this pass. Run the command again when you want another pass.\n`,
+          `\n🛑 Highlight limit reached: ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} groups highlighted in this pass. ${nextStep}\n`,
         ),
       );
-      break;
     }
 
     if (!options.relocate) break;
+    if (locatedGroupIds.size >= pickerRanks.length) break;
   }
 
+  const passNote =
+    options.relocate && passCount > 0
+      ? ` across ${passCount} pass${passCount === 1 ? "" : "es"}`
+      : "";
   console.log(
     pc.dim(
-      `\nPhone locating finished. ${locatedCount} group${locatedCount === 1 ? "" : "s"} brought onto your phone screen this pass, with ${highlightedGroupIds.size} of ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} highlights used. Press Back on the phone to clear any selection left there.\n`,
+      `\nPhone locating finished. ${locatedGroupIds.size} group${locatedGroupIds.size === 1 ? "" : "s"} brought onto your phone screen${passNote}, with ${highlightedCount} highlighted. Press Back on the phone to clear any selection left there.\n`,
     ),
   );
 }
