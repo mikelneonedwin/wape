@@ -82,8 +82,10 @@ import {
   deleteRoom,
   findKnownOneoffLabel,
   getAllKnownLists,
+  backfillGroupContributionsFromBackup,
   getAppConfig,
   getContactProvenance,
+  getGroupNoveltyCounts,
   getIgnoredGroups,
   getIgnoredJidSet,
   getRoomById,
@@ -92,6 +94,7 @@ import {
   getSavedLinksFile,
   getLastAdhocScanFile,
   getWapeConfigFile,
+  isGroupContributionsBackfilled,
   isGroupInRoom,
   matchesGroupSearchTokens,
   moveContactsBetweenLists,
@@ -131,6 +134,13 @@ const joinNameParts = (parts?: string | string[] | null): string =>
   (Array.isArray(parts) ? parts.join(" ") : (parts ?? ""))
     .replace(/\s+/g, " ")
     .trim();
+
+const toSaveLinkSources = (
+  sources: { jid: string | null; firstSeenAtMs?: number | null }[],
+): { groupJid: string | null; firstSeenAtMs?: number | null }[] =>
+  sources
+    .filter((s) => Boolean(s.jid))
+    .map((s) => ({ groupJid: s.jid, firstSeenAtMs: s.firstSeenAtMs }));
 
 const program = new Command();
 
@@ -702,8 +712,11 @@ async function executeGroupExport(
   console.log(
     pc.dim("\nExtracting and sieving unique Nigerian phone numbers..."),
   );
-  const { uniqueNigerianNumbers: uniqueExtracts, groupPhonesMap } =
-    await extractNigerianNumbersWithGroupMapping(db, targetGroupJids);
+  const {
+    uniqueNigerianNumbers: uniqueExtracts,
+    groupPhonesMap,
+    groupPhoneFirstSeenMs,
+  } = await extractNigerianNumbersWithGroupMapping(db, targetGroupJids);
   const sortedExtracts = Array.from(uniqueExtracts).sort();
   writeFileSync(
     getLastAdhocScanFile(),
@@ -728,6 +741,7 @@ async function executeGroupExport(
           communityName: gMeta?.communityName ?? null,
           phones,
           participantCount: gMeta?.participantCount ?? null,
+          phoneFirstSeenMs: groupPhoneFirstSeenMs.get(jidRowId),
         };
       },
     );
@@ -822,6 +836,7 @@ async function scanMultipleRooms(
         communityName: gMeta?.communityName ?? null,
         phones,
         participantCount: gMeta?.participantCount ?? null,
+        phoneFirstSeenMs: extraction.groupPhoneFirstSeenMs.get(jidRowId),
       };
     },
   );
@@ -1572,6 +1587,8 @@ oneoffCmd
               url: item.link,
               groupJid: item.sources[0]?.jid,
               groupName: item.sources[0]?.subject,
+              firstSeenAtMs: item.sources[0]?.firstSeenAtMs,
+              sources: toSaveLinkSources(item.sources),
             })),
           );
         }
@@ -2163,7 +2180,30 @@ roomCmd
         const roomGroups = groups.filter((group) =>
           activeJids.has(group.jidRowId),
         );
-        const ranks = await rankRoomGroups(db, roomGroups, days);
+        if (!isGroupContributionsBackfilled()) {
+          console.log(
+            pc.dim(
+              "\nBackfilling contribution ledger from backup history (one-time)...",
+            ),
+          );
+          backfillGroupContributionsFromBackup(db.$client);
+        }
+        const nowMs = Date.now();
+        const cutoffMs = nowMs - Math.max(1, days) * 24 * 60 * 60 * 1000;
+        const noveltyByJid = getGroupNoveltyCounts(
+          roomGroups.map((g) => g.jidString),
+          cutoffMs,
+          nowMs,
+        );
+        const noveltyByGroup = new Map(
+          roomGroups.map((g) => [
+            g.jidRowId,
+            noveltyByJid.get(g.jidString) ?? { novelPhones: 0, novelLinks: 0 },
+          ]),
+        );
+        const ranks = await rankRoomGroups(db, roomGroups, days, nowMs, {
+          noveltyByGroup,
+        });
         printRoomRank(room, ranks, days, { sortBy, sortOrder });
 
         const locateRequested =
@@ -2881,6 +2921,8 @@ async function executeBundle(
         url: item.link,
         groupJid: item.sources[0]?.jid,
         groupName: item.sources[0]?.subject,
+        firstSeenAtMs: item.sources[0]?.firstSeenAtMs,
+        sources: toSaveLinkSources(item.sources),
       })),
     );
   }
@@ -3730,6 +3772,8 @@ async function handleExtractLinks(
               url: item.link,
               groupJid: matchedSource?.jid,
               groupName: matchedSource?.subject,
+              firstSeenAtMs: matchedSource?.firstSeenAtMs,
+              sources: toSaveLinkSources(item.sources),
             };
           }),
         );
@@ -3800,6 +3844,8 @@ async function handleExtractLinks(
         url: item.link,
         groupJid: item.sources[0]?.jid,
         groupName: item.sources[0]?.subject,
+        firstSeenAtMs: item.sources[0]?.firstSeenAtMs,
+        sources: toSaveLinkSources(item.sources),
       })),
     );
 

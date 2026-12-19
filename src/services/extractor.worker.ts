@@ -150,8 +150,10 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
     number,
     {
       totalMembers: number;
+      identifiableMembers: number;
       nigerianCount: number;
       newMembers: number;
+      newIdentifiableMembers: number;
       newNigerianCount: number;
     }
   >();
@@ -160,15 +162,19 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
     if (!s) {
       s = {
         totalMembers: 0,
+        identifiableMembers: 0,
         nigerianCount: 0,
         newMembers: 0,
+        newIdentifiableMembers: 0,
         newNigerianCount: 0,
       };
       stats.set(row.groupJidRowId, s);
     }
     s.totalMembers++;
+    const hasPhone = row.phone !== null && row.phone.trim().length > 0;
+    if (hasPhone) s.identifiableMembers++;
     const isNigerian =
-      row.phone !== null && normalizeNigerianPhoneNumber(row.phone) !== null;
+      hasPhone && normalizeNigerianPhoneNumber(row.phone!) !== null;
     if (isNigerian) s.nigerianCount++;
     if (row.addTimestamp !== null) {
       const timestampSeconds =
@@ -186,22 +192,24 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
         );
       if (isObservedJoin) {
         s.newMembers++;
+        if (hasPhone) s.newIdentifiableMembers++;
         if (isNigerian) s.newNigerianCount++;
       }
     }
   }
 
   const placeholders = jids.map(() => "?").join(",");
-  const queryCutoffSeconds = Math.min(
+  const queryCutoffSeconds = Math.max(
     cutoffSeconds,
-    ...jids.map((jid) => inviteStartByGroup.get(jid) ?? cutoffSeconds),
+    Math.min(
+      nowSeconds,
+      ...jids.map((jid) => inviteStartByGroup.get(jid) ?? cutoffSeconds),
+    ),
   );
   // No local fallback here: a failure must report back so the caller runs
   // its sequential path, which has the invite-only fallback query. Rows are
   // streamed and filtered per group so short tenure groups only count
-  // messages since the owner joined, without materialising every message.
-  // Invite links keep their original semantics of every link seen since
-  // the owner joined, independent of the ranking window.
+  // messages and invites since the owner joined, within the ranking window.
   const messageRowIter = db
     .query(
       `SELECT
@@ -257,8 +265,10 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
     return {
       groupJidRowId,
       totalMembers: s?.totalMembers ?? 0,
+      identifiableMembers: s?.identifiableMembers ?? 0,
       nigerianCount: s?.nigerianCount ?? 0,
       newMembers: s?.newMembers ?? 0,
+      newIdentifiableMembers: s?.newIdentifiableMembers ?? 0,
       newNigerianCount: s?.newNigerianCount ?? 0,
       messageCount: messagesByGroup.get(groupJidRowId) ?? 0,
       inviteCodes: Array.from(invitesByGroup.get(groupJidRowId) ?? []),

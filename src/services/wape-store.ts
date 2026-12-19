@@ -287,12 +287,26 @@ function initWapeDbSchema(db: Database): void {
       PRIMARY KEY (targets_key, contact_id)
     );
 
+    CREATE TABLE IF NOT EXISTS group_contributions (
+      group_jid TEXT NOT NULL,
+      item_kind TEXT NOT NULL,
+      item_key TEXT NOT NULL,
+      produced_at INTEGER NOT NULL,
+      PRIMARY KEY (group_jid, item_kind, item_key)
+    );
+
+    CREATE TABLE IF NOT EXISTS group_contributions_backfill (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      completed_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
     CREATE INDEX IF NOT EXISTS idx_groups_jid ON groups(jid);
     CREATE INDEX IF NOT EXISTS idx_room_groups_room ON room_groups(room_id);
     CREATE INDEX IF NOT EXISTS idx_room_groups_group ON room_groups(group_id);
     CREATE INDEX IF NOT EXISTS idx_cgs_group ON contact_group_sources(group_id);
     CREATE INDEX IF NOT EXISTS idx_lc_contact ON list_contacts(contact_id);
+    CREATE INDEX IF NOT EXISTS idx_gc_group_kind_time ON group_contributions(group_jid, item_kind, produced_at);
   `);
 
   const savedLinksCols = db.query(`PRAGMA table_info(saved_links)`).all() as {
@@ -985,6 +999,8 @@ export interface RecordProvenanceGroupItem {
   communityName: string | null;
   phones: string[];
   participantCount?: number | null;
+  /** Normalized phone -> earliest join timestamp (ms) in this group. */
+  phoneFirstSeenMs?: Map<string, number> | Record<string, number>;
 }
 
 const GROUP_UPSERT_SQL = `INSERT INTO groups (source_id, jid, subject, community_name, participant_count, participant_count_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(source_id, jid) DO UPDATE SET subject = excluded.subject, community_name = excluded.community_name, participant_count = COALESCE(excluded.participant_count, groups.participant_count), participant_count_at = CASE WHEN excluded.participant_count IS NOT NULL THEN excluded.participant_count_at ELSE groups.participant_count_at END`;
@@ -1038,14 +1054,15 @@ function getContactIdsByPhone(
 }
 
 /**
- * Inserts only phones not already in contacts. On repeat scans most
- * candidates exist, so one phone-set load beats per-phone insert probes.
+ * Inserts only phones not already in contacts, returning the set of newly
+ * inserted phones so callers can credit contributing groups in the same
+ * transaction without an extra contacts lookup.
  */
 function insertMissingContacts(
   db: ReturnType<typeof getWapeDb>,
   uniquePhones: Set<string>,
   now: number,
-): void {
+): Set<string> {
   const existingRows = db.query(`SELECT phone FROM contacts`).all() as {
     phone: string;
   }[];
@@ -1056,6 +1073,70 @@ function insertMissingContacts(
     "contacts",
     "phone, created_at",
     missing.map((phone) => [phone, now]),
+    true,
+  );
+  return new Set(missing);
+}
+
+function getPhoneFirstSeenMs(
+  firstSeen: Map<string, number> | Record<string, number> | undefined,
+  phone: string,
+): number | undefined {
+  if (!firstSeen) return undefined;
+  if (firstSeen instanceof Map) return firstSeen.get(phone);
+  return firstSeen[phone];
+}
+
+/**
+ * Records net-new phone contributions for every group that surfaced a newly
+ * discovered phone during this scan. All groups containing a newly discovered
+ * phone receive credit, stamped at the member's join timestamp in that group
+ * (or scan time if unavailable).
+ */
+function recordPhoneContributions(
+  db: ReturnType<typeof getWapeDb>,
+  groups: {
+    jid: string;
+    phones: string[];
+    phoneFirstSeenMs?: Map<string, number> | Record<string, number>;
+  }[],
+  newlyInsertedPhones: Set<string>,
+  now: number,
+): void {
+  if (newlyInsertedPhones.size === 0) return;
+
+  const staged = new Map<
+    string,
+    { groupJid: string; phone: string; producedAt: number }
+  >();
+  for (const group of groups) {
+    for (const rawPhone of group.phones) {
+      const normalized = normalizeNigerianPhoneNumber(rawPhone);
+      if (!normalized || !newlyInsertedPhones.has(normalized)) continue;
+      const seenAt = getPhoneFirstSeenMs(group.phoneFirstSeenMs, normalized);
+      const producedAt =
+        seenAt !== undefined && Number.isFinite(seenAt) ? seenAt : now;
+      const key = `${group.jid}\0${normalized}`;
+      const prev = staged.get(key);
+      if (!prev || producedAt < prev.producedAt) {
+        staged.set(key, { groupJid: group.jid, phone: normalized, producedAt });
+      }
+    }
+  }
+
+  if (staged.size === 0) return;
+  const rows = Array.from(staged.values())
+    .sort(
+      (a, b) =>
+        a.groupJid.localeCompare(b.groupJid) || a.phone.localeCompare(b.phone),
+    )
+    .map((entry) => [entry.groupJid, "phone", entry.phone, entry.producedAt]);
+
+  insertRowsBatched(
+    db,
+    "group_contributions",
+    "group_jid, item_kind, item_key, produced_at",
+    rows,
     true,
   );
 }
@@ -1290,8 +1371,9 @@ export function recordScanProvenance(options: {
       }
     }
 
-    insertMissingContacts(db, uniquePhones, now);
+    const newlyInsertedPhones = insertMissingContacts(db, uniquePhones, now);
     const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
+    recordPhoneContributions(db, options.groups, newlyInsertedPhones, now);
 
     const cgsRows: (string | number)[][] = [];
     for (const row of provRows) {
@@ -1331,6 +1413,8 @@ export interface BatchRoomScanProvenanceItem {
   communityName: string | null;
   phones: string[];
   participantCount?: number | null;
+  /** Normalized phone -> earliest join timestamp (ms) in this group. */
+  phoneFirstSeenMs?: Map<string, number> | Record<string, number>;
 }
 
 export interface BatchRoomScanResult {
@@ -1369,8 +1453,14 @@ export function syncRoomsBatchToStore(options: {
 
     // 2. Insert all newly discovered Nigerian contacts directly from the
     // deduplicated set, then resolve phone -> contact_id once in JS.
-    insertMissingContacts(db, uniquePhones, now);
+    const newlyInsertedPhones = insertMissingContacts(db, uniquePhones, now);
     const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
+    recordPhoneContributions(
+      db,
+      options.provenanceGroups,
+      newlyInsertedPhones,
+      now,
+    );
 
     // 3. Resolve or insert source
     const ownerPhone = storedOwnerPhone(options.ownerPhone);
@@ -2424,10 +2514,21 @@ export function getSavedLinks(
   }
 }
 
+export interface SaveLinkSourceInput {
+  groupJid?: string | null;
+  firstSeenAtMs?: number | null;
+}
+
 export function saveLinks(
   newLinks: (
     | string
-    | { url: string; groupJid?: string | null; groupName?: string | null }
+    | {
+        url: string;
+        groupJid?: string | null;
+        groupName?: string | null;
+        firstSeenAtMs?: number | null;
+        sources?: SaveLinkSourceInput[];
+      }
   )[],
 ): {
   addedCount: number;
@@ -2438,6 +2539,10 @@ export function saveLinks(
   let addedCount = 0;
 
   db.transaction(() => {
+    const linkContribStmt = db.prepare(
+      `INSERT OR IGNORE INTO group_contributions (group_jid, item_kind, item_key, produced_at) VALUES (?, 'link', ?, ?)`,
+    );
+
     for (const entry of newLinks) {
       const rawUrl = typeof entry === "string" ? entry : entry.url;
       const trimmed = rawUrl.trim();
@@ -2445,6 +2550,16 @@ export function saveLinks(
 
       const groupJid = typeof entry === "string" ? undefined : entry.groupJid;
       const groupName = typeof entry === "string" ? undefined : entry.groupName;
+      const entryFirstSeen =
+        typeof entry === "string" ? undefined : entry.firstSeenAtMs;
+      const sources =
+        typeof entry === "string"
+          ? []
+          : entry.sources && entry.sources.length > 0
+            ? entry.sources
+            : groupJid
+              ? [{ groupJid, firstSeenAtMs: entryFirstSeen }]
+              : [];
 
       const existing = db
         .query(
@@ -2460,6 +2575,16 @@ export function saveLinks(
           `INSERT INTO saved_links (url, saved_at, group_jid, group_name) VALUES (?, ?, ?, ?)`,
           [trimmed, now, groupJid ?? null, groupName ?? null],
         );
+        for (const src of sources) {
+          if (!src.groupJid) continue;
+          const producedAt =
+            src.firstSeenAtMs !== undefined &&
+            src.firstSeenAtMs !== null &&
+            Number.isFinite(src.firstSeenAtMs)
+              ? src.firstSeenAtMs
+              : now;
+          linkContribStmt.run(src.groupJid, trimmed, producedAt);
+        }
         addedCount++;
       } else if (
         (existing.group_jid === null && groupJid) ||
@@ -2478,6 +2603,274 @@ export function saveLinks(
     addedCount,
     totalCount: allLinks.length,
   };
+}
+
+export interface GroupNoveltyCounts {
+  novelPhones: number;
+  novelLinks: number;
+}
+
+export function isGroupContributionsBackfilled(): boolean {
+  const db = getWapeDb();
+  const row = db
+    .query(`SELECT 1 as ok FROM group_contributions_backfill WHERE id = 1`)
+    .get() as { ok: number } | null;
+  return row !== null;
+}
+
+export function getGroupNoveltyCounts(
+  groupJids: string[],
+  cutoffMs: number,
+  nowMs: number,
+): Map<string, GroupNoveltyCounts> {
+  const result = new Map<string, GroupNoveltyCounts>();
+  if (groupJids.length === 0) return result;
+  for (const jid of groupJids) {
+    result.set(jid, { novelPhones: 0, novelLinks: 0 });
+  }
+
+  const db = getWapeDb();
+  const chunkSize = 450;
+  for (let i = 0; i < groupJids.length; i += chunkSize) {
+    const chunk = groupJids.slice(i, i + chunkSize);
+    const placeholders = chunk.map(() => "?").join(",");
+    const rows = db
+      .query(
+        `SELECT group_jid as groupJid, item_kind as itemKind, COUNT(*) as cnt
+         FROM group_contributions
+         WHERE group_jid IN (${placeholders})
+           AND produced_at >= ?
+           AND produced_at <= ?
+         GROUP BY group_jid, item_kind`,
+      )
+      .all(...chunk, cutoffMs, nowMs) as {
+      groupJid: string;
+      itemKind: string;
+      cnt: number;
+    }[];
+    for (const row of rows) {
+      const entry = result.get(row.groupJid);
+      if (!entry) continue;
+      if (row.itemKind === "phone") entry.novelPhones = row.cnt;
+      else if (row.itemKind === "link") entry.novelLinks = row.cnt;
+    }
+  }
+  return result;
+}
+
+/**
+ * One-time backfill of `group_contributions` from a WhatsApp backup SQLite
+ * handle when the ledger is still empty. Uses earliest per-group join/post
+ * timestamps bounded by when Wape first saved each item globally.
+ */
+export function backfillGroupContributionsFromBackup(
+  backupSqlite: ReturnType<typeof getWapeDb>,
+): { phoneRows: number; linkRows: number } {
+  const db = getWapeDb();
+  const toMs = (ts: number) => (ts > 1_000_000_000_000 ? ts : ts * 1000);
+
+  const contactCreatedAt = new Map<string, number>();
+  for (const row of db
+    .query(`SELECT phone, created_at FROM contacts`)
+    .iterate() as Iterable<{ phone: string; created_at: number }>) {
+    contactCreatedAt.set(row.phone, row.created_at);
+  }
+
+  const savedLinkAt = new Map<string, number>();
+  for (const row of db
+    .query(`SELECT url, saved_at FROM saved_links`)
+    .iterate() as Iterable<{ url: string; saved_at: number }>) {
+    savedLinkAt.set(row.url, row.saved_at);
+  }
+
+  const phoneStaged: (string | number)[][] = [];
+  if (contactCreatedAt.size > 0) {
+    type PartRow = {
+      groupJid: string | null;
+      phone: string | null;
+      minAddTs: number | null;
+    };
+    let partRows: Iterable<PartRow>;
+    try {
+      partRows = backupSqlite
+        .query(
+          `SELECT
+             COALESCE(gj.raw_string, gj.user || '@' || gj.server) as groupJid,
+             COALESCE(
+               CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
+               CASE WHEN pj.server = 's.whatsapp.net' THEN pj.user END
+             ) as phone,
+             MIN(gpu.add_timestamp) as minAddTs
+           FROM group_participant_user gpu
+           JOIN jid gj ON gpu.group_jid_row_id = gj._id
+           LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+           LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
+           LEFT JOIN jid pj ON jm.jid_row_id = pj._id
+           WHERE gpu.add_timestamp IS NOT NULL
+             AND gj.server = 'g.us'
+           GROUP BY groupJid, phone`,
+        )
+        .iterate() as Iterable<PartRow>;
+    } catch {
+      try {
+        partRows = backupSqlite
+          .query(
+            `SELECT
+               COALESCE(gj.raw_string, gj.user || '@' || gj.server) as groupJid,
+               CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone,
+               MIN(gpu.add_timestamp) as minAddTs
+             FROM group_participant_user gpu
+             JOIN jid gj ON gpu.group_jid_row_id = gj._id
+             LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+             WHERE gpu.add_timestamp IS NOT NULL
+               AND gj.server = 'g.us'
+             GROUP BY groupJid, phone`,
+          )
+          .iterate() as Iterable<PartRow>;
+      } catch {
+        partRows = [];
+      }
+    }
+
+    const byPhone = new Map<
+      string,
+      { globalMinMs: number; groups: Map<string, number> }
+    >();
+    for (const row of partRows) {
+      if (!row.groupJid || !row.phone || row.minAddTs === null) continue;
+      if (!Number.isFinite(row.minAddTs)) continue;
+      const normalized = normalizeNigerianPhoneNumber(row.phone);
+      if (!normalized || !contactCreatedAt.has(normalized)) continue;
+      const joinedAtMs = toMs(row.minAddTs);
+      if (!Number.isFinite(joinedAtMs)) continue;
+
+      let bucket = byPhone.get(normalized);
+      if (!bucket) {
+        bucket = { globalMinMs: joinedAtMs, groups: new Map() };
+        byPhone.set(normalized, bucket);
+      } else if (joinedAtMs < bucket.globalMinMs) {
+        bucket.globalMinMs = joinedAtMs;
+      }
+      const prev = bucket.groups.get(row.groupJid);
+      if (prev === undefined || joinedAtMs < prev) {
+        bucket.groups.set(row.groupJid, joinedAtMs);
+      }
+    }
+
+    for (const [phone, bucket] of byPhone) {
+      const createdAt = contactCreatedAt.get(phone);
+      if (createdAt === undefined) continue;
+      const upperBound = Math.max(createdAt, bucket.globalMinMs);
+      for (const [groupJid, joinedAtMs] of bucket.groups) {
+        if (joinedAtMs <= upperBound) {
+          phoneStaged.push([groupJid, "phone", phone, joinedAtMs]);
+        }
+      }
+    }
+    phoneStaged.sort(
+      (a, b) =>
+        String(a[0]).localeCompare(String(b[0])) ||
+        String(a[2]).localeCompare(String(b[2])),
+    );
+  }
+
+  const linkStaged: (string | number)[][] = [];
+  if (savedLinkAt.size > 0) {
+    type MsgRow = {
+      groupJid: string | null;
+      textData: string | null;
+      timestamp: number | null;
+    };
+    let msgRows: Iterable<MsgRow>;
+    try {
+      msgRows = backupSqlite
+        .query(
+          `SELECT
+             COALESCE(gj.raw_string, gj.user || '@' || gj.server) as groupJid,
+             m.text_data as textData,
+             m.timestamp as timestamp
+           FROM message m
+           JOIN chat c ON m.chat_row_id = c._id
+           JOIN jid gj ON c.jid_row_id = gj._id
+           WHERE gj.server = 'g.us'
+             AND m.text_data LIKE '%chat.whatsapp.com%'
+             AND m.timestamp IS NOT NULL`,
+        )
+        .iterate() as Iterable<MsgRow>;
+    } catch {
+      msgRows = [];
+    }
+
+    const linkRegex = /(?:https?:\/\/)?chat\.whatsapp\.com\/([a-zA-Z0-9_-]+)/gi;
+    const byUrl = new Map<
+      string,
+      { globalMinMs: number; groups: Map<string, number> }
+    >();
+    for (const row of msgRows) {
+      if (!row.groupJid || !row.textData || row.timestamp === null) continue;
+      if (!Number.isFinite(row.timestamp)) continue;
+      const postedAtMs = toMs(row.timestamp);
+      if (!Number.isFinite(postedAtMs)) continue;
+
+      linkRegex.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = linkRegex.exec(row.textData)) !== null) {
+        if (!match[1]) continue;
+        const url = `https://chat.whatsapp.com/${match[1]}`;
+        if (!savedLinkAt.has(url)) continue;
+
+        let bucket = byUrl.get(url);
+        if (!bucket) {
+          bucket = { globalMinMs: postedAtMs, groups: new Map() };
+          byUrl.set(url, bucket);
+        } else if (postedAtMs < bucket.globalMinMs) {
+          bucket.globalMinMs = postedAtMs;
+        }
+        const prev = bucket.groups.get(row.groupJid);
+        if (prev === undefined || postedAtMs < prev) {
+          bucket.groups.set(row.groupJid, postedAtMs);
+        }
+      }
+    }
+
+    for (const [url, bucket] of byUrl) {
+      const savedAt = savedLinkAt.get(url);
+      if (savedAt === undefined) continue;
+      const upperBound = Math.max(savedAt, bucket.globalMinMs);
+      for (const [groupJid, postedAtMs] of bucket.groups) {
+        if (postedAtMs <= upperBound) {
+          linkStaged.push([groupJid, "link", url, postedAtMs]);
+        }
+      }
+    }
+    linkStaged.sort(
+      (a, b) =>
+        String(a[0]).localeCompare(String(b[0])) ||
+        String(a[2]).localeCompare(String(b[2])),
+    );
+  }
+
+  db.transaction(() => {
+    insertRowsBatched(
+      db,
+      "group_contributions",
+      "group_jid, item_kind, item_key, produced_at",
+      phoneStaged,
+      true,
+    );
+    insertRowsBatched(
+      db,
+      "group_contributions",
+      "group_jid, item_kind, item_key, produced_at",
+      linkStaged,
+      true,
+    );
+    db.query(
+      `INSERT OR REPLACE INTO group_contributions_backfill (id, completed_at) VALUES (1, ?)`,
+    ).run(Date.now());
+  })();
+
+  return { phoneRows: phoneStaged.length, linkRows: linkStaged.length };
 }
 
 /**
