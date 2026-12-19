@@ -47,6 +47,8 @@ import {
 import {
   addGroupsToRoomInteractive,
   createRoomInteractive,
+  filterRoomRanks,
+  formatAllRanksHiddenMessage,
   formatGroupLabel,
   formatProvenanceGroupItem,
   formatExtractedLinkGroups,
@@ -2082,6 +2084,14 @@ roomCmd
     "Android device serial to scroll when more than one device is connected",
   )
   .option(
+    "--include-communities",
+    "Include groups that belong to a community (left out of the rank table and picker by default)",
+  )
+  .option(
+    "--include-provisional",
+    "Include groups with a provisional score (tenure under 7 days, or under --days when --days is smaller; left out by default)",
+  )
+  .option(
     "--relocate",
     "After each sweep, return to the picker to check more groups instead of exiting. Groups already located on the phone are disabled in later pickers",
   )
@@ -2097,6 +2107,8 @@ roomCmd
         locate?: boolean;
         serial?: string;
         relocate?: boolean;
+        includeCommunities?: boolean;
+        includeProvisional?: boolean;
       },
     ) => {
       try {
@@ -2204,14 +2216,33 @@ roomCmd
         const ranks = await rankRoomGroups(db, roomGroups, days, nowMs, {
           noveltyByGroup,
         });
-        printRoomRank(room, ranks, days, { sortBy, sortOrder });
+        const visibleRanks = filterRoomRanks(ranks, {
+          days,
+          includeCommunities: options?.includeCommunities,
+          includeProvisional: options?.includeProvisional,
+        });
+        if (visibleRanks.length === 0 && ranks.length > 0) {
+          console.log(
+            pc.yellow(
+              `\n${formatAllRanksHiddenMessage({
+                roomId: room.id,
+                rankedCount: ranks.length,
+                includeCommunities: options?.includeCommunities,
+                includeProvisional: options?.includeProvisional,
+              })}\n`,
+            ),
+          );
+          return;
+        }
+        printRoomRank(room, visibleRanks, days, { sortBy, sortOrder });
 
         const locateRequested =
           options?.locate === true || options?.relocate === true;
         const locateDisabled = options?.locate === false;
         const interactiveTerminal =
           Boolean(process.stdout.isTTY) && Boolean(process.stdin.isTTY);
-        const wanted = !locateDisabled && ranks.length > 0 && locateRequested;
+        const wanted =
+          !locateDisabled && visibleRanks.length > 0 && locateRequested;
 
         if (wanted) {
           if (!interactiveTerminal) {
@@ -2233,7 +2264,7 @@ roomCmd
           );
           await runRankPhoneLocator({
             room,
-            ranks,
+            ranks: visibleRanks,
             days,
             driver,
             relocate: options?.relocate ?? false,
