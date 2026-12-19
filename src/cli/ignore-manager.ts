@@ -1,5 +1,9 @@
 import pc from "picocolors";
-import { resolveRoomGroups, type GroupSummary } from "../services/extractor";
+import {
+  collapseCommunityGroups,
+  resolveRoomGroups,
+  type GroupSummary,
+} from "../services/extractor";
 import {
   addIgnoredGroups,
   getIgnoredGroups,
@@ -189,6 +193,7 @@ export function printIgnoredGroups(groups?: GroupSummary[]): void {
     Array<{
       jid: string;
       subject: string;
+      communityName: string | null;
       participantCount?: number;
       isMissing?: boolean;
       isCommunityRoot?: boolean;
@@ -208,6 +213,7 @@ export function printIgnoredGroups(groups?: GroupSummary[]): void {
     const item = {
       jid: ig.jid,
       subject: live ? live.subject : ig.subject,
+      communityName: comm ?? null,
       participantCount: live?.participantCount,
       isMissing: groups ? !live : false,
       isCommunityRoot: live?.isCommunityRoot,
@@ -244,7 +250,7 @@ export function printIgnoredGroups(groups?: GroupSummary[]): void {
     });
 
     console.log(`  ${pc.cyan(pc.bold(`🏛️  ${commName}`))}`);
-    for (const item of commItems) {
+    for (const item of collapseCommunityGroups(commItems)) {
       const num = pc.dim(globalIndex.toString().padStart(3, " ") + ".");
       globalIndex++;
       const isRoot = item.isCommunityRoot;

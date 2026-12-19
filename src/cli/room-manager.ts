@@ -1,6 +1,7 @@
 import pc from "picocolors";
 import {
   MINIMUM_OBSERVATION_DAYS,
+  collapseCommunityGroups,
   resolveRoomGroups,
   type GroupSummary,
   type RoomGroupRank,
@@ -351,7 +352,7 @@ export function printGroups(
   const roomSuffix = options?.roomId ? ` IN ROOM '${options.roomId}'` : "";
 
   if (options?.rank) {
-    const ranked = [...groups].sort((a, b) => {
+    const ranked = [...collapseCommunityGroups(groups)].sort((a, b) => {
       if (b.participantCount !== a.participantCount) {
         return b.participantCount - a.participantCount;
       }
@@ -379,11 +380,13 @@ export function printGroups(
     return;
   }
 
+  const displayGroups = collapseCommunityGroups(groups);
+
   console.log(pc.cyan("\n" + "=".repeat(75)));
   console.log(
     pc.bold(
       pc.cyan(
-        `👥 ACTIVE WHATSAPP GROUPS${roomSuffix} (${groups.length} total)`,
+        `👥 ACTIVE WHATSAPP GROUPS${roomSuffix} (${displayGroups.length} total)`,
       ),
     ),
   );
@@ -392,7 +395,7 @@ export function printGroups(
   const communityMap = new Map<string, GroupSummary[]>();
   const standaloneItems: GroupSummary[] = [];
 
-  for (const g of groups) {
+  for (const g of displayGroups) {
     if (g.communityName) {
       const list = communityMap.get(g.communityName) ?? [];
       list.push(g);
@@ -797,22 +800,23 @@ export function printRoomDetail(room: Room, groups?: GroupSummary[]): void {
 
 export function printRoomGroups(room: Room, groups?: GroupSummary[]): void {
   const resolved = resolveRoomGroups(room, groups);
+  const displayItems = collapseCommunityGroups(resolved.resolvedItems);
 
-  if (resolved.resolvedItems.length === 0) {
+  if (displayItems.length === 0) {
     console.log(pc.yellow(`\nNo groups configured in room '${room.id}'.\n`));
     return;
   }
 
   console.log(
     pc.cyan(
-      `\n📋 Groups in room '${pc.bold(room.id)}' (${resolved.resolvedItems.length} groups):\n`,
+      `\n📋 Groups in room '${pc.bold(room.id)}' (${displayItems.length} groups):\n`,
     ),
   );
 
-  const communityMap = new Map<string, typeof resolved.resolvedItems>();
-  const standaloneItems: typeof resolved.resolvedItems = [];
+  const communityMap = new Map<string, typeof displayItems>();
+  const standaloneItems: typeof displayItems = [];
 
-  for (const item of resolved.resolvedItems) {
+  for (const item of displayItems) {
     if (item.communityName) {
       const list = communityMap.get(item.communityName) ?? [];
       list.push(item);

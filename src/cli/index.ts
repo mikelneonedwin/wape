@@ -16,6 +16,7 @@ import {
   fetchCommunities,
   getExitedGroupJids,
   rankRoomGroups,
+  resolveCommunityRankGroups,
   resolveRoomGroups,
   type GroupSummary,
 } from "../services/extractor";
@@ -113,6 +114,7 @@ import {
   type AppConfig,
   type BatchRoomScanItem,
   type BatchRoomScanProvenanceItem,
+  type GroupNoveltyCounts,
   type RecordProvenanceGroupItem,
   type Room,
 } from "../services/wape-store";
@@ -2192,6 +2194,10 @@ roomCmd
         const roomGroups = groups.filter((group) =>
           activeJids.has(group.jidRowId),
         );
+        const groupByJidRowId = new Map(
+          groups.map((group) => [group.jidRowId, group]),
+        );
+        const rankGroups = resolveCommunityRankGroups(roomGroups, groups);
         if (!isGroupContributionsBackfilled()) {
           console.log(
             pc.dim(
@@ -2202,18 +2208,34 @@ roomCmd
         }
         const nowMs = Date.now();
         const cutoffMs = nowMs - Math.max(1, days) * 24 * 60 * 60 * 1000;
+        const noveltyJids = Array.from(
+          new Set(
+            rankGroups.flatMap((group) => {
+              const statsGroup =
+                groupByJidRowId.get(group.statsJidRowId ?? group.jidRowId) ??
+                group;
+              return [group.jidString, statsGroup.jidString];
+            }),
+          ),
+        );
         const noveltyByJid = getGroupNoveltyCounts(
-          roomGroups.map((g) => g.jidString),
+          noveltyJids,
           cutoffMs,
           nowMs,
         );
-        const noveltyByGroup = new Map(
-          roomGroups.map((g) => [
-            g.jidRowId,
-            noveltyByJid.get(g.jidString) ?? { novelPhones: 0, novelLinks: 0 },
-          ]),
-        );
-        const ranks = await rankRoomGroups(db, roomGroups, days, nowMs, {
+        const noveltyByGroup = new Map<number, GroupNoveltyCounts>();
+        for (const group of rankGroups) {
+          const statsJidRowId = group.statsJidRowId ?? group.jidRowId;
+          const statsGroup = groupByJidRowId.get(statsJidRowId) ?? group;
+          noveltyByGroup.set(
+            statsJidRowId,
+            noveltyByJid.get(statsGroup.jidString) ?? {
+              novelPhones: 0,
+              novelLinks: 0,
+            },
+          );
+        }
+        const ranks = await rankRoomGroups(db, rankGroups, days, nowMs, {
           noveltyByGroup,
         });
         const visibleRanks = filterRoomRanks(ranks, {

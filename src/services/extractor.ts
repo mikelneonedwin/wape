@@ -26,6 +26,78 @@ export interface GroupSummary {
   isStandalone?: boolean;
 }
 
+export interface CommunityGroupLike {
+  subject: string;
+  communityName: string | null;
+  participantCount?: number;
+  isCommunityRoot?: boolean;
+  isAnnouncement?: boolean;
+  groupType?: number;
+}
+
+export function isCommunityRootGroup(group: CommunityGroupLike): boolean {
+  return group.isCommunityRoot ?? group.groupType === 1;
+}
+
+export function isCommunityAnnouncementGroup(
+  group: CommunityGroupLike,
+): boolean {
+  return group.isAnnouncement ?? group.groupType === 3;
+}
+
+/**
+ * A community is stored twice: its root chat, which only lists the members you
+ * can see, and its announcement group, which lists the whole community. For
+ * display, keep one entry per community: the root supplies the community's
+ * name and the announcement supplies its member count, and the duplicate
+ * announcement row is dropped when the root is present.
+ */
+export function collapseCommunityGroups<T extends CommunityGroupLike>(
+  items: T[],
+): T[] {
+  const announcementByCommunity = new Map<string, T>();
+  const rootCommunityNames = new Set<string>();
+  for (const item of items) {
+    if (isCommunityRootGroup(item)) {
+      rootCommunityNames.add(item.communityName ?? item.subject);
+    }
+    if (!isCommunityAnnouncementGroup(item) || !item.communityName) continue;
+    const existing = announcementByCommunity.get(item.communityName);
+    if (
+      !existing ||
+      (item.participantCount ?? 0) > (existing.participantCount ?? 0)
+    ) {
+      announcementByCommunity.set(item.communityName, item);
+    }
+  }
+
+  const result: T[] = [];
+  for (const item of items) {
+    if (isCommunityRootGroup(item)) {
+      const announcement = announcementByCommunity.get(
+        item.communityName ?? item.subject,
+      );
+      if (!announcement) {
+        result.push(item);
+        continue;
+      }
+      const withFullCount = { ...item };
+      withFullCount.participantCount = announcement.participantCount;
+      result.push(withFullCount);
+      continue;
+    }
+    if (
+      isCommunityAnnouncementGroup(item) &&
+      item.communityName &&
+      rootCommunityNames.has(item.communityName)
+    ) {
+      continue;
+    }
+    result.push(item);
+  }
+  return result;
+}
+
 export interface CommunitySummary {
   jidRowId: number;
   jidString: string;
@@ -34,12 +106,28 @@ export interface CommunitySummary {
 }
 
 /**
- * Resolves the parent Community name for a given group chat based on its group_type,
- * direct node relationships, and participant containment in community announcement groups.
+ * Lists communities by their full-membership announcement group. The
+ * announcement supplies the identity and member count, while the community's
+ * root chat supplies the displayed name.
  */
 export async function fetchCommunities(
   db: AppDatabase,
 ): Promise<CommunitySummary[]> {
+  const groupRows = db.$client
+    .query<CommunityGroupRow, []>(
+      `SELECT jid_row_id as jidRowId, subject, group_type as groupType
+       FROM chat
+       WHERE subject IS NOT NULL AND subject != ''`,
+    )
+    .all();
+  const { rootMap, g3ParentMap } = resolveCommunityNameMaps(db, groupRows);
+
+  const rootJidBySubject = new Map<string, number>();
+  for (const [jidRowId, subject] of rootMap) {
+    const key = subject.trim().toLowerCase();
+    if (!rootJidBySubject.has(key)) rootJidBySubject.set(key, jidRowId);
+  }
+
   const rows = db.$client
     .query<
       {
@@ -62,69 +150,59 @@ export async function fetchCommunities(
        FROM chat c
        LEFT JOIN jid j ON c.jid_row_id = j._id
        LEFT JOIN group_participant_user gpu ON c.jid_row_id = gpu.group_jid_row_id
-       LEFT JOIN community_chat cc ON cc.chat_row_id = c._id
        WHERE c.group_type = 3
          AND c.subject IS NOT NULL AND c.subject != ''
-         AND (cc.closed IS NULL OR cc.closed = 0)
        GROUP BY c.jid_row_id, j.user, j.server, j.raw_string, c.subject
        ORDER BY memberCount DESC, c.subject COLLATE NOCASE ASC`,
     )
     .all();
 
-  return rows
-    .filter((row) => row.jidRowId !== null && row.subject)
-    .map((row) => ({
+  const communities: CommunitySummary[] = [];
+  for (const row of rows) {
+    if (row.jidRowId === null || !row.subject) continue;
+    const parentName = (g3ParentMap.get(row.jidRowId) ?? row.subject).trim();
+    const rootJidRowId = rootJidBySubject.get(parentName.toLowerCase());
+
+    communities.push({
       jidRowId: row.jidRowId,
       jidString:
         row.jidRawString ??
         (row.jidUser && row.jidServer
           ? `${row.jidUser}@${row.jidServer}`
           : `${row.jidRowId}`),
-      subject: row.subject!.trim(),
+      subject:
+        rootJidRowId !== undefined
+          ? rootMap.get(rootJidRowId)!.trim()
+          : row.subject.trim(),
       memberCount: row.memberCount,
-    }));
+    });
+  }
+  return communities;
 }
 
-export async function fetchAllGroups(
-  db: AppDatabase,
-  options?: { includeZeroParticipants?: boolean },
-): Promise<GroupSummary[]> {
-  // 1. Query group chats and JIDs directly without scanning/joining all participant rows
-  const groupRows = db.$client
-    .query<
-      {
-        jidRowId: number;
-        jidUser: string | null;
-        jidServer: string | null;
-        jidRawString: string | null;
-        subject: string | null;
-        groupType: number | null;
-      },
-      []
-    >(
-      `SELECT
-         c.jid_row_id as jidRowId,
-         j.user as jidUser,
-         j.server as jidServer,
-         j.raw_string as jidRawString,
-         c.subject,
-         c.group_type as groupType
-       FROM chat c
-       LEFT JOIN jid j ON c.jid_row_id = j._id
-       WHERE c.subject IS NOT NULL AND c.subject != ''`,
-    )
-    .all();
+interface CommunityGroupRow {
+  jidRowId: number | null;
+  subject: string | null;
+  groupType: number | null;
+}
 
-  // 2. Query community parent root chats (group_type = 1)
+interface CommunityNameMaps {
+  rootMap: Map<number, string>;
+  directParentMap: Map<number, string>;
+  g3ParentMap: Map<number, string>;
+}
+
+/**
+ * Resolves the community names shared by a community's root chat and its
+ * announcement group. The root subject is the community's actual name, and
+ * `g3ParentMap` keys each announcement group's JID row to that name.
+ */
+function resolveCommunityNameMaps(
+  db: AppDatabase,
+  groupRows: CommunityGroupRow[],
+): CommunityNameMaps {
   const rootRows = db.$client
-    .query<
-      {
-        jidRowId: number | null;
-        subject: string | null;
-        groupType: number | null;
-      },
-      []
-    >(
+    .query<CommunityGroupRow, []>(
       `SELECT jid_row_id as jidRowId, subject, group_type as groupType
        FROM chat
        WHERE group_type = 1 AND subject IS NOT NULL AND subject != ''`,
@@ -138,7 +216,6 @@ export async function fetchAllGroups(
     }
   }
 
-  // 3. Query direct parent links from message_system_with_group_nodes if table is present
   const directParentMap = new Map<number, string>();
   try {
     const nodeRows = db.$client
@@ -209,18 +286,16 @@ export async function fetchAllGroups(
     // Graceful fallback if table is not present
   }
 
-  // 4. Map announcement groups (group_type = 3) to their parent community
   const g3ParentMap = new Map<number, string>();
   const sortedRoots = Array.from(rootMap.values()).sort(
     (a, b) => b.length - a.length,
   );
 
   for (const g of groupRows) {
-    if (g.groupType === 3 && g.subject) {
-      const direct =
-        g.jidRowId !== null ? directParentMap.get(g.jidRowId) : undefined;
+    if (g.groupType === 3 && g.subject && g.jidRowId !== null) {
+      const direct = directParentMap.get(g.jidRowId);
       if (direct) {
-        g3ParentMap.set(g.jidRowId!, direct);
+        g3ParentMap.set(g.jidRowId, direct);
       } else {
         let matched: string | null = null;
         const s3 = g.subject.trim().toLowerCase();
@@ -257,10 +332,48 @@ export async function fetchAllGroups(
           }
         }
 
-        g3ParentMap.set(g.jidRowId!, matched || g.subject.trim());
+        g3ParentMap.set(g.jidRowId, matched || g.subject.trim());
       }
     }
   }
+
+  return { rootMap, directParentMap, g3ParentMap };
+}
+
+export async function fetchAllGroups(
+  db: AppDatabase,
+  options?: { includeZeroParticipants?: boolean },
+): Promise<GroupSummary[]> {
+  // 1. Query group chats and JIDs directly without scanning/joining all participant rows
+  const groupRows = db.$client
+    .query<
+      {
+        jidRowId: number;
+        jidUser: string | null;
+        jidServer: string | null;
+        jidRawString: string | null;
+        subject: string | null;
+        groupType: number | null;
+      },
+      []
+    >(
+      `SELECT
+         c.jid_row_id as jidRowId,
+         j.user as jidUser,
+         j.server as jidServer,
+         j.raw_string as jidRawString,
+         c.subject,
+         c.group_type as groupType
+       FROM chat c
+       LEFT JOIN jid j ON c.jid_row_id = j._id
+       WHERE c.subject IS NOT NULL AND c.subject != ''`,
+    )
+    .all();
+
+  const { rootMap, directParentMap, g3ParentMap } = resolveCommunityNameMaps(
+    db,
+    groupRows,
+  );
 
   // 5. Batch query participant memberships with raw SQL to determine counts & community containment
   const allParticipantRows = db.$client
@@ -431,6 +544,27 @@ export async function fetchAllGroups(
       isSubgroup,
       isStandalone,
     });
+  }
+
+  // The root chat only lists the members you can see, while its announcement
+  // group holds the whole community, so the root reports the full count too.
+  const announcementCountByCommunity = new Map<string, number>();
+  for (const group of validGroups) {
+    if (!group.isAnnouncement || !group.communityName) continue;
+    announcementCountByCommunity.set(
+      group.communityName,
+      Math.max(
+        announcementCountByCommunity.get(group.communityName) ?? 0,
+        group.participantCount,
+      ),
+    );
+  }
+  for (const group of validGroups) {
+    if (!group.isCommunityRoot) continue;
+    const count = announcementCountByCommunity.get(
+      group.communityName ?? group.subject,
+    );
+    if (count !== undefined) group.participantCount = count;
   }
 
   // Sort groups:
@@ -1085,43 +1219,90 @@ function getOwnerJoinedAtByGroup(
   nowMs: number,
 ): Map<number, number> {
   const joinedAtByGroup = new Map<number, number>();
-  if (groupJidRowIds.length === 0 || selfRowIds.size === 0) {
+  if (groupJidRowIds.length === 0) {
     return joinedAtByGroup;
   }
 
-  try {
-    const selfIds = Array.from(selfRowIds);
-    const selfPlaceholders = selfIds.map(() => "?").join(",");
-    const groupPlaceholders = groupJidRowIds.map(() => "?").join(",");
-    const rows = db.$client
-      .query<
-        {
-          groupJidRowId: number;
-          addTimestamp: number | null;
-        },
-        number[]
-      >(
-        `SELECT group_jid_row_id as groupJidRowId, add_timestamp as addTimestamp
-         FROM group_participant_user
-         WHERE user_jid_row_id IN (${selfPlaceholders})
-           AND group_jid_row_id IN (${groupPlaceholders})`,
-      )
-      .all(...selfIds, ...groupJidRowIds);
+  if (selfRowIds.size > 0) {
+    try {
+      const selfIds = Array.from(selfRowIds);
+      const selfPlaceholders = selfIds.map(() => "?").join(",");
+      const groupPlaceholders = groupJidRowIds.map(() => "?").join(",");
+      const rows = db.$client
+        .query<
+          {
+            groupJidRowId: number;
+            addTimestamp: number | null;
+          },
+          number[]
+        >(
+          `SELECT group_jid_row_id as groupJidRowId, add_timestamp as addTimestamp
+           FROM group_participant_user
+           WHERE user_jid_row_id IN (${selfPlaceholders})
+             AND group_jid_row_id IN (${groupPlaceholders})`,
+        )
+        .all(...selfIds, ...groupJidRowIds);
 
-    for (const row of rows) {
-      if (row.addTimestamp === null || !Number.isFinite(row.addTimestamp)) {
-        continue;
+      for (const row of rows) {
+        if (row.addTimestamp === null || !Number.isFinite(row.addTimestamp)) {
+          continue;
+        }
+        if (row.addTimestamp <= 0) continue;
+        const joinedAtMs = timestampToMs(row.addTimestamp);
+        if (!Number.isFinite(joinedAtMs) || joinedAtMs > nowMs) continue;
+        const existing = joinedAtByGroup.get(row.groupJidRowId);
+        if (existing === undefined || joinedAtMs < existing) {
+          joinedAtByGroup.set(row.groupJidRowId, joinedAtMs);
+        }
       }
-      if (row.addTimestamp <= 0) continue;
-      const joinedAtMs = timestampToMs(row.addTimestamp);
-      if (!Number.isFinite(joinedAtMs) || joinedAtMs > nowMs) continue;
-      const existing = joinedAtByGroup.get(row.groupJidRowId);
-      if (existing === undefined || joinedAtMs < existing) {
+    } catch {
+      // Leave join times unknown so ranking falls back to the full window
+    }
+  }
+
+  // Some linked community groups keep no owner row in group_participant_user,
+  // but WhatsApp still records a "you joined" system message. Use the latest
+  // such join as the membership start when the participant row is missing and
+  // nothing says the group was left.
+  const missingJoinGroupIds = groupJidRowIds.filter(
+    (groupJidRowId) => !joinedAtByGroup.has(groupJidRowId),
+  );
+  const exitedGroupIds =
+    selfRowIds.size > 0
+      ? getExitedGroupJids(db, missingJoinGroupIds)
+      : new Set<number>();
+  const joinFallbackGroupIds = missingJoinGroupIds.filter(
+    (groupJidRowId) => !exitedGroupIds.has(groupJidRowId),
+  );
+  if (joinFallbackGroupIds.length > 0) {
+    try {
+      const missingPlaceholders = joinFallbackGroupIds.map(() => "?").join(",");
+      const joinRows = db.$client
+        .query<{ groupJidRowId: number; joinedAt: number | null }, number[]>(
+          `SELECT c.jid_row_id as groupJidRowId, max(m.timestamp) as joinedAt
+           FROM message_system_group msg
+           JOIN message m ON m._id = msg.message_row_id
+           JOIN chat c ON c._id = m.chat_row_id
+           WHERE msg.is_me_joined = 1
+             AND c.jid_row_id IN (${missingPlaceholders})
+           GROUP BY c.jid_row_id`,
+        )
+        .all(...joinFallbackGroupIds);
+      for (const row of joinRows) {
+        if (row.joinedAt === null || !Number.isFinite(row.joinedAt)) continue;
+        const joinedAtMs = timestampToMs(row.joinedAt);
+        if (
+          !Number.isFinite(joinedAtMs) ||
+          joinedAtMs <= 0 ||
+          joinedAtMs > nowMs
+        ) {
+          continue;
+        }
         joinedAtByGroup.set(row.groupJidRowId, joinedAtMs);
       }
+    } catch {
+      // Older backups may not record join system messages.
     }
-  } catch {
-    // Leave join times unknown so ranking falls back to the full window
   }
 
   return joinedAtByGroup;
@@ -1607,6 +1788,12 @@ export async function rankRoomGroups(
     jidRowId: number;
     subject: string;
     communityName?: string | null;
+    /**
+     * Chat whose participant record describes this group. A community root
+     * carries only the members you can see, while its announcement group
+     * carries the whole community, so the root ranks from the announcement.
+     */
+    statsJidRowId?: number;
   }[],
   days = 30,
   nowMs = Date.now(),
@@ -1619,13 +1806,17 @@ export async function rankRoomGroups(
   const windowDays = Math.max(1, days);
   const nowSeconds = nowMs / 1000;
   const cutoffSeconds = nowSeconds - windowDays * 24 * 60 * 60;
-  const groupJidRowIds = groups.map((group) => group.jidRowId);
-  const placeholders = groupJidRowIds.map(() => "?").join(",");
+  const statsJidByGroup = new Map<number, number>();
+  for (const group of groups) {
+    statsJidByGroup.set(group.jidRowId, group.statsJidRowId ?? group.jidRowId);
+  }
+  const statsJidRowIds = Array.from(new Set(statsJidByGroup.values()));
+  const placeholders = statsJidRowIds.map(() => "?").join(",");
 
   const selfJidRowIds = await getSelfJidRowIds(db);
   const joinedAtByGroup = getOwnerJoinedAtByGroup(
     db,
-    groupJidRowIds,
+    statsJidRowIds,
     selfJidRowIds,
     nowMs,
   );
@@ -1635,7 +1826,7 @@ export async function rankRoomGroups(
   // when the window allows it, so a one or two day burst cannot be scaled
   // up to a full window at full weight.
   const minimumObservationDays = Math.min(MINIMUM_OBSERVATION_DAYS, windowDays);
-  for (const groupJidRowId of groupJidRowIds) {
+  for (const groupJidRowId of statsJidRowIds) {
     const joinedAtMs = joinedAtByGroup.get(groupJidRowId);
     if (joinedAtMs === undefined) {
       observationDaysByGroup.set(groupJidRowId, windowDays);
@@ -1648,7 +1839,7 @@ export async function rankRoomGroups(
       Math.min(windowDays, Math.max(minimumObservationDays, tenureDays)),
     );
   }
-  const shortTenureGroupIds = groupJidRowIds.filter((groupJidRowId) => {
+  const shortTenureGroupIds = statsJidRowIds.filter((groupJidRowId) => {
     const tenureDays = tenureDaysByGroup.get(groupJidRowId);
     return tenureDays !== undefined && tenureDays < windowDays;
   });
@@ -1665,8 +1856,8 @@ export async function rankRoomGroups(
     }
   >();
 
-  for (const group of groups) {
-    stats.set(group.jidRowId, {
+  for (const groupJidRowId of statsJidRowIds) {
+    stats.set(groupJidRowId, {
       totalMembers: 0,
       identifiableMembers: 0,
       nigerianCount: 0,
@@ -1677,7 +1868,7 @@ export async function rankRoomGroups(
   }
 
   const observedStartSecondsByGroup = new Map<number, number>(
-    groupJidRowIds.map((groupJidRowId) => {
+    statsJidRowIds.map((groupJidRowId) => {
       const tenureDays = tenureDaysByGroup.get(groupJidRowId);
       const joinedAtMs = joinedAtByGroup.get(groupJidRowId);
       const startSeconds =
@@ -1692,7 +1883,7 @@ export async function rankRoomGroups(
   const inviteStartSecondsByGroup = observedStartSecondsByGroup;
   const parallelRank = await tryParallelRank({
     db,
-    groups,
+    groups: statsJidRowIds.map((jidRowId) => ({ jidRowId })),
     cutoffSeconds,
     nowSeconds,
     startSecondsByGroup: observedStartSecondsByGroup,
@@ -1724,7 +1915,7 @@ export async function rankRoomGroups(
     }[] = [];
 
     try {
-      rows = db.$client.query(query).all(...groupJidRowIds) as typeof rows;
+      rows = db.$client.query(query).all(...statsJidRowIds) as typeof rows;
     } catch {
       const fallbackQuery = `
       SELECT
@@ -1738,7 +1929,7 @@ export async function rankRoomGroups(
     `;
       rows = db.$client
         .query(fallbackQuery)
-        .all(...groupJidRowIds) as typeof rows;
+        .all(...statsJidRowIds) as typeof rows;
     }
 
     for (const row of rows) {
@@ -1819,7 +2010,7 @@ export async function rankRoomGroups(
         cutoffSeconds,
         Math.min(
           nowSeconds,
-          ...groupJidRowIds.map(
+          ...statsJidRowIds.map(
             (groupJidRowId) =>
               observedStartSecondsByGroup.get(groupJidRowId) ?? cutoffSeconds,
           ),
@@ -1839,7 +2030,7 @@ export async function rankRoomGroups(
         AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?
     `,
         )
-        .iterate(...groupJidRowIds, queryStartSeconds, nowSeconds) as Iterable<{
+        .iterate(...statsJidRowIds, queryStartSeconds, nowSeconds) as Iterable<{
         groupJidRowId: number;
         textData: string | null;
         timestamp: number | null;
@@ -2029,7 +2220,8 @@ export async function rankRoomGroups(
   }
 
   const ranked = groups.map((group) => {
-    const groupStats = stats.get(group.jidRowId)!;
+    const statsJidRowId = statsJidByGroup.get(group.jidRowId) ?? group.jidRowId;
+    const groupStats = stats.get(statsJidRowId)!;
     const memberDenominator =
       groupStats.identifiableMembers > 0
         ? groupStats.identifiableMembers
@@ -2054,12 +2246,12 @@ export async function rankRoomGroups(
           )
         : 0;
 
-    const joinedAtMs = joinedAtByGroup.get(group.jidRowId) ?? null;
-    const tenureDays = tenureDaysByGroup.get(group.jidRowId) ?? null;
+    const joinedAtMs = joinedAtByGroup.get(statsJidRowId) ?? null;
+    const tenureDays = tenureDaysByGroup.get(statsJidRowId) ?? null;
     const observationDays =
-      observationDaysByGroup.get(group.jidRowId) ?? windowDays;
-    const uniqueInviteLinks = inviteLinksByGroup.get(group.jidRowId)?.size ?? 0;
-    const novelty = options?.noveltyByGroup?.get(group.jidRowId);
+      observationDaysByGroup.get(statsJidRowId) ?? windowDays;
+    const uniqueInviteLinks = inviteLinksByGroup.get(statsJidRowId)?.size ?? 0;
+    const novelty = options?.noveltyByGroup?.get(statsJidRowId);
     const novelNigerianCount = novelty
       ? novelty.novelPhones
       : groupStats.newNigerianCount;
@@ -2083,7 +2275,7 @@ export async function rankRoomGroups(
       novelNigerianCount,
       novelInviteLinks,
       messagesPerDay: Number(
-        ((messagesByGroup.get(group.jidRowId) ?? 0) / observationDays).toFixed(
+        ((messagesByGroup.get(statsJidRowId) ?? 0) / observationDays).toFixed(
           2,
         ),
       ),
@@ -2196,6 +2388,52 @@ export async function rankRoomGroups(
       sensitivity: "base",
     });
   });
+}
+
+/**
+ * A community appears twice in a backup: the community root chat, whose
+ * participant list only holds the members you are allowed to see, and the
+ * announcement group, which holds every member of the community. Ranking the
+ * root by its own short list understates the community, so a root takes the
+ * announcement group as its stats source. When a room holds both records they
+ * are one community, so the root is kept as the row's identity (it is the chat
+ * you can act on) and the duplicate announcement entry is dropped.
+ */
+export function resolveCommunityRankGroups(
+  roomGroups: GroupSummary[],
+  allGroups: GroupSummary[],
+): (GroupSummary & { statsJidRowId?: number })[] {
+  const announcementByCommunity = new Map<string, GroupSummary>();
+  for (const group of allGroups) {
+    if (!group.isAnnouncement || !group.communityName) continue;
+    const existing = announcementByCommunity.get(group.communityName);
+    if (!existing || group.participantCount > existing.participantCount) {
+      announcementByCommunity.set(group.communityName, group);
+    }
+  }
+
+  const byStatsSource = new Map<
+    number,
+    GroupSummary & { statsJidRowId?: number }
+  >();
+  for (const group of roomGroups) {
+    const announcement = group.isCommunityRoot
+      ? announcementByCommunity.get(group.communityName ?? group.subject)
+      : undefined;
+    const statsJidRowId =
+      announcement && announcement.jidRowId !== group.jidRowId
+        ? announcement.jidRowId
+        : undefined;
+    const statsSource = statsJidRowId ?? group.jidRowId;
+    const existing = byStatsSource.get(statsSource);
+    if (!existing || (!existing.isCommunityRoot && group.isCommunityRoot)) {
+      byStatsSource.set(
+        statsSource,
+        statsJidRowId ? { ...group, statsJidRowId } : group,
+      );
+    }
+  }
+  return Array.from(byStatsSource.values());
 }
 
 /**

@@ -963,7 +963,8 @@ describe("Group and Community Extractor", () => {
     const { Database } = await import("bun:sqlite");
     const { drizzle } = await import("drizzle-orm/bun-sqlite");
     const schema = await import("../src/db/schema");
-    const { fetchAllGroups } = await import("../src/services/extractor");
+    const { fetchAllGroups, fetchCommunities, collapseCommunityGroups } =
+      await import("../src/services/extractor");
 
     const sqlite = new Database(":memory:");
     sqlite.run(`
@@ -1036,7 +1037,9 @@ describe("Group and Community Extractor", () => {
 
     const root = groups.find((g) => g.subject === "Tech Community");
     expect(root?.isCommunityRoot).toBe(true);
-    expect(root?.participantCount).toBe(1);
+    // The root reports the announcement group's full membership, not the
+    // single visible member stored against the root chat.
+    expect(root?.participantCount).toBe(4);
     expect(root?.communityName).toBe("Tech Community");
 
     const ann = groups.find(
@@ -1056,6 +1059,82 @@ describe("Group and Community Extractor", () => {
     const family = groups.find((g) => g.subject === "Family Group");
     expect(family?.communityName).toBeNull();
     expect(family?.isStandalone).toBe(true);
+
+    const communities = await fetchCommunities(db);
+    expect(communities).toHaveLength(1);
+    // The announcement group is the community's identity and full count,
+    // while the root supplies the displayed name.
+    expect(communities[0]?.jidRowId).toBe(101);
+    expect(communities[0]?.subject).toBe("Tech Community");
+    expect(communities[0]?.memberCount).toBe(4);
+
+    const collapsed = collapseCommunityGroups(groups);
+    expect(collapsed.some((group) => group.isAnnouncement)).toBe(false);
+    expect(
+      collapsed.find((group) => group.isCommunityRoot)?.participantCount,
+    ).toBe(4);
+  });
+
+  it("ranks a community root from its announcement record and keeps one row per community", async () => {
+    const { resolveCommunityRankGroups } =
+      await import("../src/services/extractor");
+
+    const root = {
+      jidRowId: 1,
+      jidString: "120363000000000001@g.us",
+      subject: "Tech Community",
+      groupType: 1,
+      communityName: "Tech Community",
+      participantCount: 1,
+      isCommunityRoot: true,
+    };
+    const announcement = {
+      jidRowId: 2,
+      jidString: "120363000000000002@g.us",
+      subject: "Tech Community Announcements",
+      groupType: 3,
+      communityName: "Tech Community",
+      participantCount: 250,
+      isAnnouncement: true,
+    };
+    const subgroup = {
+      jidRowId: 3,
+      jidString: "120363000000000003@g.us",
+      subject: "Frontend Devs",
+      groupType: 2,
+      communityName: "Tech Community",
+      participantCount: 30,
+      isSubgroup: true,
+    };
+    const standalone = {
+      jidRowId: 4,
+      jidString: "120363000000000004@g.us",
+      subject: "Family Group",
+      groupType: 0,
+      communityName: null,
+      participantCount: 6,
+      isStandalone: true,
+    };
+    const allGroups = [root, announcement, subgroup, standalone];
+
+    const resolved = resolveCommunityRankGroups(allGroups, allGroups);
+    // The announcement duplicate is folded into the root, which keeps its
+    // own identity but reads its numbers from the announcement.
+    expect(resolved.map((group) => group.subject)).toEqual([
+      "Tech Community",
+      "Frontend Devs",
+      "Family Group",
+    ]);
+    const rankedRoot = resolved.find(
+      (group) => group.subject === "Tech Community",
+    );
+    expect(rankedRoot?.jidRowId).toBe(1);
+    expect(rankedRoot?.statsJidRowId).toBe(2);
+
+    // The announcement is still found when only the root is in the room.
+    const rootOnly = resolveCommunityRankGroups([root], allGroups);
+    expect(rootOnly).toHaveLength(1);
+    expect(rootOnly[0]?.statsJidRowId).toBe(2);
   });
 
   it("dynamically resolves all storage paths relative to custom WAPE_HOME", async () => {
@@ -1276,6 +1355,115 @@ describe("Group and Community Extractor", () => {
     expect(ranks[1]?.uniqueInviteLinks).toBe(1);
     expect(ranks[1]?.messagesPerDay).toBe(0.03);
     expect(ranks[1]?.acceptanceScore).toBe(0.5);
+  });
+
+  it("uses a community root's announcement record for its rank statistics", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+    sqlite.run(`
+      INSERT INTO jid (_id, user, server) VALUES
+        (1, '2348011111111', 's.whatsapp.net'),
+        (2, '2348022222222', 's.whatsapp.net'),
+        (3, '14155552671', 's.whatsapp.net');
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (201, 101, 'Tech Community', 1),
+        (202, 102, 'Tech Community Announcements', 3);
+    `);
+    const nowSeconds = 1_800_000_000;
+    const oldSeconds = nowSeconds - 60 * 24 * 60 * 60;
+    sqlite.run(`
+      INSERT INTO group_participant_user
+        (group_jid_row_id, user_jid_row_id, add_timestamp)
+      VALUES
+        (101, 1, ${oldSeconds}),
+        (102, 1, ${oldSeconds}),
+        (102, 2, ${oldSeconds}),
+        (102, 3, ${oldSeconds});
+    `);
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        {
+          jidRowId: 101,
+          subject: "Tech Community",
+          communityName: "Tech Community",
+          statsJidRowId: 102,
+        },
+      ],
+      30,
+      nowSeconds * 1000,
+    );
+
+    expect(ranks).toHaveLength(1);
+    expect(ranks[0]?.groupJidRowId).toBe(101);
+    expect(ranks[0]?.totalMembers).toBe(3);
+    expect(ranks[0]?.nigerianCount).toBe(2);
+    expect(ranks[0]?.nigerianPercentage).toBe(66.7);
+  });
+
+  it("recovers tenure from a join system message when the owner row is missing", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+      CREATE TABLE message_system_group (message_row_id INTEGER PRIMARY KEY, is_me_joined INTEGER, group_history_last_counted_message_timestamp_ms INTEGER);
+    `);
+    sqlite.run(`
+      INSERT INTO jid (_id, user, server, type) VALUES
+        (1, '2348011111111', 's.whatsapp.net', 11),
+        (2, '2348022222222', 's.whatsapp.net', 0);
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (201, 101, 'Linked Community Group', 2);
+      INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id)
+        VALUES (101, 2);
+    `);
+    const nowSeconds = 1_800_000_000;
+    const joinedSeconds = nowSeconds - 5 * 24 * 60 * 60;
+    sqlite.run(`
+      INSERT INTO message (_id, chat_row_id, text_data, timestamp)
+        VALUES (1, 201, NULL, ${joinedSeconds * 1000});
+      INSERT INTO message_system_group (message_row_id, is_me_joined)
+        VALUES (1, 1);
+    `);
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        {
+          jidRowId: 101,
+          subject: "Linked Community Group",
+          communityName: null,
+        },
+      ],
+      30,
+      nowSeconds * 1000,
+    );
+
+    expect(ranks).toHaveLength(1);
+    expect(ranks[0]?.tenureDays).not.toBeNull();
+    expect(ranks[0]?.tenureDays).toBeCloseTo(5, 1);
   });
 
   it("handles scoring edge cases for tiny groups, large non-Nigerian groups, and stagnant rooms", async () => {
