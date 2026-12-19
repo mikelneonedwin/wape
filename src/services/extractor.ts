@@ -1130,6 +1130,25 @@ function getOwnerJoinedAtByGroup(
 export interface GroupProvenanceExtraction {
   uniqueNigerianNumbers: Set<string>;
   groupPhonesMap: Map<number, Set<string>>;
+  /** jidRowId -> normalized phone -> earliest member join timestamp (ms). */
+  groupPhoneFirstSeenMs: Map<number, Map<string, number>>;
+}
+
+function recordGroupPhoneFirstSeen(
+  groupPhoneFirstSeenMs: Map<number, Map<string, number>>,
+  groupJidRowId: number,
+  phone: string,
+  addTimestamp: number | null,
+): void {
+  if (addTimestamp === null || !Number.isFinite(addTimestamp)) return;
+  const joinedAtMs = timestampToMs(addTimestamp);
+  if (!Number.isFinite(joinedAtMs)) return;
+  const firstSeen = groupPhoneFirstSeenMs.get(groupJidRowId);
+  if (!firstSeen) return;
+  const existing = firstSeen.get(phone);
+  if (existing === undefined || joinedAtMs < existing) {
+    firstSeen.set(phone, joinedAtMs);
+  }
 }
 
 export async function extractNigerianNumbersWithGroupMapping(
@@ -1140,14 +1159,17 @@ export async function extractNigerianNumbersWithGroupMapping(
     return {
       uniqueNigerianNumbers: new Set<string>(),
       groupPhonesMap: new Map<number, Set<string>>(),
+      groupPhoneFirstSeenMs: new Map<number, Map<string, number>>(),
     };
   }
 
   const uniqueNigerianNumbers = new Set<string>();
   const groupPhonesMap = new Map<number, Set<string>>();
+  const groupPhoneFirstSeenMs = new Map<number, Map<string, number>>();
 
   for (const id of groupJidRowIds) {
     groupPhonesMap.set(id, new Set<string>());
+    groupPhoneFirstSeenMs.set(id, new Map<string, number>());
   }
 
   const sqliteDb = db.$client;
@@ -1160,7 +1182,8 @@ export async function extractNigerianNumbersWithGroupMapping(
         COALESCE(
           CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
           CASE WHEN pj.server = 's.whatsapp.net' THEN pj.user END
-        ) as phone
+        ) as phone,
+        gpu.add_timestamp as addTimestamp
       FROM group_participant_user gpu
       LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
       LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
@@ -1175,7 +1198,8 @@ export async function extractNigerianNumbersWithGroupMapping(
         COALESCE(
           CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
           CASE WHEN pj.server = 's.whatsapp.net' THEN pj.user END
-        ) as phone
+        ) as phone,
+        NULL as addTimestamp
       FROM group_past_participant_user gpu
       LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
       LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
@@ -1190,6 +1214,7 @@ export async function extractNigerianNumbersWithGroupMapping(
         .all(...groupJidRowIds, ...groupJidRowIds) as {
         groupJidRowId: number;
         phone: string | null;
+        addTimestamp: number | null;
       }[];
 
       for (const row of rows) {
@@ -1201,6 +1226,12 @@ export async function extractNigerianNumbersWithGroupMapping(
           if (gSet) {
             gSet.add(normalized);
           }
+          recordGroupPhoneFirstSeen(
+            groupPhoneFirstSeenMs,
+            row.groupJidRowId,
+            normalized,
+            row.addTimestamp,
+          );
         }
       }
     } catch {
@@ -1212,7 +1243,8 @@ export async function extractNigerianNumbersWithGroupMapping(
           j.user as user,
           j.server as server,
           pj.user as phoneUser,
-          pj.server as phoneServer
+          pj.server as phoneServer,
+          gpu.add_timestamp as addTimestamp
         FROM group_participant_user gpu
         LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
         LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
@@ -1226,6 +1258,7 @@ export async function extractNigerianNumbersWithGroupMapping(
           server: string | null;
           phoneUser: string | null;
           phoneServer: string | null;
+          addTimestamp: number | null;
         }[];
         for (const row of rows) {
           let candidateNumber: string | null = null;
@@ -1245,6 +1278,12 @@ export async function extractNigerianNumbersWithGroupMapping(
                 groupPhonesMap.set(row.groupJidRowId, gSet);
               }
               gSet.add(normalized);
+              recordGroupPhoneFirstSeen(
+                groupPhoneFirstSeenMs,
+                row.groupJidRowId,
+                normalized,
+                row.addTimestamp,
+              );
             }
           }
         }
@@ -1254,7 +1293,7 @@ export async function extractNigerianNumbersWithGroupMapping(
     }
   }
 
-  return { uniqueNigerianNumbers, groupPhonesMap };
+  return { uniqueNigerianNumbers, groupPhonesMap, groupPhoneFirstSeenMs };
 }
 
 export async function extractNigerianNumbersFromGroups(
@@ -1284,6 +1323,8 @@ export interface ExtractedLinkSource {
   jid: string | null;
   subject: string | null;
   isGroup: boolean;
+  /** Earliest message timestamp (ms) carrying this link in this chat. */
+  firstSeenAtMs?: number | null;
 }
 
 /**
@@ -1299,6 +1340,7 @@ export async function extractWhatsAppGroupLinksWithSources(
     SELECT 
       m.text_data as textData,
       m.chat_row_id as chatRowId,
+      m.timestamp as timestamp,
       c.subject as subject,
       COALESCE(j.raw_string, (j.user || '@' || j.server)) as jid,
       j.server as server,
@@ -1327,6 +1369,7 @@ export async function extractWhatsAppGroupLinksWithSources(
   type LinkMessageRow = {
     textData: string | null;
     chatRowId: number;
+    timestamp: number | null;
     subject: string | null;
     jid: string | null;
     server: string | null;
@@ -1348,6 +1391,7 @@ export async function extractWhatsAppGroupLinksWithSources(
         SELECT 
           m.text_data as textData,
           m.chat_row_id as chatRowId,
+          m.timestamp as timestamp,
           c.subject as subject,
           NULL as jid,
           NULL as server,
@@ -1365,6 +1409,7 @@ export async function extractWhatsAppGroupLinksWithSources(
         SELECT 
           text_data as textData,
           chat_row_id as chatRowId,
+          timestamp as timestamp,
           NULL as subject,
           NULL as jid,
           NULL as server,
@@ -1399,11 +1444,16 @@ export async function extractWhatsAppGroupLinksWithSources(
           row.groupType === 1 ||
           (row.subject && row.subject.trim().length > 0),
         );
+        const firstSeenAtMs =
+          row.timestamp !== null && Number.isFinite(row.timestamp)
+            ? timestampToMs(row.timestamp)
+            : null;
         const sourceInfo: ExtractedLinkSource = {
           chatRowId: row.chatRowId,
           jid: row.jid ?? null,
           subject: row.subject ?? null,
           isGroup,
+          firstSeenAtMs,
         };
 
         const existingSources = linkMap.get(link);
@@ -1417,6 +1467,23 @@ export async function extractWhatsAppGroupLinksWithSources(
           );
           if (!alreadyPresent) {
             existingSources.push(sourceInfo);
+          } else if (firstSeenAtMs !== null) {
+            // Rows stream newest to oldest, so each repeat sighting of the
+            // same chat is an earlier post; keep the earliest timestamp.
+            for (const s of existingSources) {
+              if (
+                s.chatRowId === sourceInfo.chatRowId ||
+                (s.jid && sourceInfo.jid && s.jid === sourceInfo.jid)
+              ) {
+                if (
+                  s.firstSeenAtMs === null ||
+                  s.firstSeenAtMs === undefined ||
+                  firstSeenAtMs < s.firstSeenAtMs
+                ) {
+                  s.firstSeenAtMs = firstSeenAtMs;
+                }
+              }
+            }
           }
         }
 
@@ -1516,6 +1583,7 @@ export interface RoomGroupRank {
   groupJidRowId: number;
   subject: string;
   totalMembers: number;
+  identifiableMembers?: number;
   nigerianCount: number;
   nigerianPercentage: number;
   newMembers: number;
@@ -1523,6 +1591,8 @@ export interface RoomGroupRank {
   newNigerianCount: number;
   newNigerianPercentage: number;
   uniqueInviteLinks: number;
+  novelNigerianCount?: number;
+  novelInviteLinks?: number;
   messagesPerDay: number;
   acceptanceScore: number;
   joinedAtMs?: number | null;
@@ -1538,6 +1608,9 @@ export async function rankRoomGroups(
   }[],
   days = 30,
   nowMs = Date.now(),
+  options?: {
+    noveltyByGroup?: Map<number, { novelPhones: number; novelLinks: number }>;
+  },
 ): Promise<RoomGroupRank[]> {
   if (groups.length === 0) return [];
 
@@ -1582,8 +1655,10 @@ export async function rankRoomGroups(
     number,
     {
       totalMembers: number;
+      identifiableMembers: number;
       nigerianCount: number;
       newMembers: number;
+      newIdentifiableMembers: number;
       newNigerianCount: number;
     }
   >();
@@ -1591,8 +1666,10 @@ export async function rankRoomGroups(
   for (const group of groups) {
     stats.set(group.jidRowId, {
       totalMembers: 0,
+      identifiableMembers: 0,
       nigerianCount: 0,
       newMembers: 0,
+      newIdentifiableMembers: 0,
       newNigerianCount: 0,
     });
   }
@@ -1610,12 +1687,7 @@ export async function rankRoomGroups(
       return [groupJidRowId, startSeconds];
     }),
   );
-  const inviteStartSecondsByGroup = new Map<number, number>(
-    groupJidRowIds.map((groupJidRowId) => {
-      const joinedAtMs = joinedAtByGroup.get(groupJidRowId);
-      return [groupJidRowId, joinedAtMs === undefined ? 0 : joinedAtMs / 1000];
-    }),
-  );
+  const inviteStartSecondsByGroup = observedStartSecondsByGroup;
   const parallelRank = await tryParallelRank({
     db,
     groups,
@@ -1629,6 +1701,7 @@ export async function rankRoomGroups(
     const query = `
     SELECT
       gpu.group_jid_row_id as groupJidRowId,
+      gpu.user_jid_row_id as userJidRowId,
       gpu.add_timestamp as addTimestamp,
       COALESCE(
         CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
@@ -1643,6 +1716,7 @@ export async function rankRoomGroups(
 
     let rows: {
       groupJidRowId: number;
+      userJidRowId: number;
       addTimestamp: number | null;
       phone: string | null;
     }[] = [];
@@ -1653,6 +1727,7 @@ export async function rankRoomGroups(
       const fallbackQuery = `
       SELECT
         gpu.group_jid_row_id as groupJidRowId,
+        gpu.user_jid_row_id as userJidRowId,
         gpu.add_timestamp as addTimestamp,
         CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone
       FROM group_participant_user gpu
@@ -1669,8 +1744,10 @@ export async function rankRoomGroups(
       if (!groupStats) continue;
 
       groupStats.totalMembers++;
+      const hasPhone = row.phone !== null && row.phone.trim().length > 0;
+      if (hasPhone) groupStats.identifiableMembers++;
       const isNigerian =
-        row.phone !== null && normalizeNigerianPhoneNumber(row.phone) !== null;
+        hasPhone && normalizeNigerianPhoneNumber(row.phone!) !== null;
       if (isNigerian) groupStats.nigerianCount++;
 
       if (row.addTimestamp !== null) {
@@ -1678,11 +1755,18 @@ export async function rankRoomGroups(
           row.addTimestamp > 1000000000000
             ? row.addTimestamp / 1000
             : row.addTimestamp;
+        const observedStartSeconds =
+          observedStartSecondsByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
         if (
-          timestampSeconds >= cutoffSeconds &&
-          timestampSeconds <= nowSeconds
+          timestampSeconds >= observedStartSeconds &&
+          timestampSeconds <= nowSeconds &&
+          !(
+            observedStartSeconds > cutoffSeconds &&
+            selfJidRowIds.has(row.userJidRowId)
+          )
         ) {
           groupStats.newMembers++;
+          if (hasPhone) groupStats.newIdentifiableMembers++;
           if (isNigerian) groupStats.newNigerianCount++;
         }
       }
@@ -1712,8 +1796,10 @@ export async function rankRoomGroups(
       const groupStats = stats.get(row.groupJidRowId);
       if (groupStats) {
         groupStats.totalMembers = row.totalMembers ?? 0;
+        groupStats.identifiableMembers = row.identifiableMembers ?? 0;
         groupStats.nigerianCount = row.nigerianCount ?? 0;
         groupStats.newMembers = row.newMembers ?? 0;
+        groupStats.newIdentifiableMembers = row.newIdentifiableMembers ?? 0;
         groupStats.newNigerianCount = row.newNigerianCount ?? 0;
       }
       messagesByGroup.set(row.groupJidRowId, row.messageCount ?? 0);
@@ -1723,56 +1809,56 @@ export async function rankRoomGroups(
     }
   } else {
     try {
-      const combinedRows = db.$client
+      // Stream rows and apply each group's observed start in JS, matching the
+      // parallel worker: groups joined mid-window only count messages and
+      // invites since the owner joined. Shared group history can now include
+      // messages from before the join, so the per-group bound is load-bearing.
+      const queryStartSeconds = Math.max(
+        cutoffSeconds,
+        Math.min(
+          nowSeconds,
+          ...groupJidRowIds.map(
+            (groupJidRowId) =>
+              observedStartSecondsByGroup.get(groupJidRowId) ?? cutoffSeconds,
+          ),
+        ),
+      );
+      const messageRowIter = db.$client
         .query(
           `
       SELECT
         c.jid_row_id as groupJidRowId,
-        SUM(
-          CASE
-            WHEN (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?
-             AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?
-            THEN 1 ELSE 0
-          END
-        ) as messageCount,
-        GROUP_CONCAT(CASE WHEN m.text_data LIKE '%chat.whatsapp.com%' THEN m.text_data END, char(10)) as inviteTexts
+        m.text_data as textData,
+        m.timestamp as timestamp
       FROM message m
       INNER JOIN chat c ON m.chat_row_id = c._id
       WHERE c.jid_row_id IN (${placeholders})
-      GROUP BY c.jid_row_id
+        AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?
+        AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?
     `,
         )
-        .all(cutoffSeconds, nowSeconds, ...groupJidRowIds) as {
+        .iterate(...groupJidRowIds, queryStartSeconds, nowSeconds) as Iterable<{
         groupJidRowId: number;
-        messageCount: number;
-        inviteTexts: string | null;
-      }[];
-      for (const row of combinedRows) {
-        messagesByGroup.set(row.groupJidRowId, row.messageCount ?? 0);
-        collectInvites(row.groupJidRowId, row.inviteTexts);
+        textData: string | null;
+        timestamp: number | null;
+      }>;
+      for (const row of messageRowIter) {
+        if (row.timestamp === null || !Number.isFinite(row.timestamp)) continue;
+        const timestampSeconds =
+          row.timestamp > 1000000000000 ? row.timestamp / 1000 : row.timestamp;
+        const observedStartSeconds =
+          observedStartSecondsByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
+        if (timestampSeconds < observedStartSeconds) continue;
+        messagesByGroup.set(
+          row.groupJidRowId,
+          (messagesByGroup.get(row.groupJidRowId) ?? 0) + 1,
+        );
+        if (row.textData && row.textData.includes("chat.whatsapp.com")) {
+          collectInvites(row.groupJidRowId, row.textData);
+        }
       }
     } catch {
-      try {
-        const inviteMessages = db.$client
-          .query(
-            `
-        SELECT c.jid_row_id as groupJidRowId, m.text_data as textData
-        FROM message m
-        INNER JOIN chat c ON m.chat_row_id = c._id
-        WHERE c.jid_row_id IN (${placeholders})
-          AND m.text_data LIKE '%chat.whatsapp.com%'
-      `,
-          )
-          .all(...groupJidRowIds) as {
-          groupJidRowId: number;
-          textData: string | null;
-        }[];
-        for (const message of inviteMessages) {
-          collectInvites(message.groupJidRowId, message.textData);
-        }
-      } catch {
-        // Leave message & invite counts at zero for backups without chat message tables.
-      }
+      // Leave message & invite counts at zero for backups without chat message tables.
     }
   }
 
@@ -1842,11 +1928,16 @@ export async function rankRoomGroups(
 
       const observedJoins = new Map<
         number,
-        { newMembers: number; newNigerianCount: number }
+        {
+          newMembers: number;
+          newIdentifiableMembers: number;
+          newNigerianCount: number;
+        }
       >();
       for (const groupJidRowId of shortTenureGroupIds) {
         observedJoins.set(groupJidRowId, {
           newMembers: 0,
+          newIdentifiableMembers: 0,
           newNigerianCount: 0,
         });
       }
@@ -1862,9 +1953,10 @@ export async function rankRoomGroups(
         const counts = observedJoins.get(row.groupJidRowId);
         if (!counts) continue;
         counts.newMembers++;
+        const hasPhone = row.phone !== null && row.phone.trim().length > 0;
+        if (hasPhone) counts.newIdentifiableMembers++;
         const isNigerian =
-          row.phone !== null &&
-          normalizeNigerianPhoneNumber(row.phone) !== null;
+          hasPhone && normalizeNigerianPhoneNumber(row.phone!) !== null;
         if (isNigerian) counts.newNigerianCount++;
       }
       for (const groupJidRowId of shortTenureGroupIds) {
@@ -1872,6 +1964,7 @@ export async function rankRoomGroups(
         const counts = observedJoins.get(groupJidRowId);
         if (groupStats && counts) {
           groupStats.newMembers = counts.newMembers;
+          groupStats.newIdentifiableMembers = counts.newIdentifiableMembers;
           groupStats.newNigerianCount = counts.newNigerianCount;
         }
       }
@@ -1933,68 +2026,27 @@ export async function rankRoomGroups(
     }
   }
 
-  const settledKnownTenureGroupIds = groupJidRowIds.filter(
-    (groupJidRowId) =>
-      joinedAtByGroup.has(groupJidRowId) &&
-      !shortTenureGroupIds.includes(groupJidRowId),
-  );
-  if (!parallelRank && settledKnownTenureGroupIds.length > 0) {
-    try {
-      const settledPlaceholders = settledKnownTenureGroupIds
-        .map(() => "?")
-        .join(",");
-      const inviteRowIter = db.$client
-        .query(
-          `
-      SELECT
-        c.jid_row_id as groupJidRowId,
-        m.text_data as textData,
-        m.timestamp as timestamp
-      FROM message m
-      INNER JOIN chat c ON m.chat_row_id = c._id
-      WHERE c.jid_row_id IN (${settledPlaceholders})
-        AND m.text_data LIKE '%chat.whatsapp.com%'
-        AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?
-    `,
-        )
-        .iterate(...settledKnownTenureGroupIds, nowSeconds) as Iterable<{
-        groupJidRowId: number;
-        textData: string | null;
-        timestamp: number | null;
-      }>;
-      for (const groupJidRowId of settledKnownTenureGroupIds) {
-        inviteLinksByGroup.set(groupJidRowId, new Set());
-      }
-      for (const row of inviteRowIter) {
-        const joinedAtMs = joinedAtByGroup.get(row.groupJidRowId);
-        if (joinedAtMs === undefined) continue;
-        if (row.timestamp === null || !Number.isFinite(row.timestamp)) {
-          continue;
-        }
-        if (timestampToMs(row.timestamp) < joinedAtMs) continue;
-        collectInvites(row.groupJidRowId, row.textData);
-      }
-    } catch {
-      // Keep the combined invite counts if the since-join recount fails
-    }
-  }
-
   const ranked = groups.map((group) => {
     const groupStats = stats.get(group.jidRowId)!;
+    const memberDenominator =
+      groupStats.identifiableMembers > 0
+        ? groupStats.identifiableMembers
+        : groupStats.totalMembers;
     const nigerianPercentage =
-      groupStats.totalMembers > 0
+      memberDenominator > 0
         ? Number(
-            (
-              (groupStats.nigerianCount / groupStats.totalMembers) *
-              100
-            ).toFixed(1),
+            ((groupStats.nigerianCount / memberDenominator) * 100).toFixed(1),
           )
         : 0;
+    const newMemberDenominator =
+      groupStats.newIdentifiableMembers > 0
+        ? groupStats.newIdentifiableMembers
+        : groupStats.newMembers;
     const newNigerianPercentage =
-      groupStats.newMembers > 0
+      newMemberDenominator > 0
         ? Number(
             (
-              (groupStats.newNigerianCount / groupStats.newMembers) *
+              (groupStats.newNigerianCount / newMemberDenominator) *
               100
             ).toFixed(1),
           )
@@ -2004,11 +2056,18 @@ export async function rankRoomGroups(
     const tenureDays = tenureDaysByGroup.get(group.jidRowId) ?? null;
     const observationDays =
       observationDaysByGroup.get(group.jidRowId) ?? windowDays;
+    const uniqueInviteLinks = inviteLinksByGroup.get(group.jidRowId)?.size ?? 0;
+    const novelty = options?.noveltyByGroup?.get(group.jidRowId);
+    const novelNigerianCount = novelty
+      ? novelty.novelPhones
+      : groupStats.newNigerianCount;
+    const novelInviteLinks = novelty ? novelty.novelLinks : uniqueInviteLinks;
 
     return {
       groupJidRowId: group.jidRowId,
       subject: group.subject,
       totalMembers: groupStats.totalMembers,
+      identifiableMembers: groupStats.identifiableMembers,
       nigerianCount: groupStats.nigerianCount,
       nigerianPercentage,
       newMembers: groupStats.newMembers,
@@ -2017,7 +2076,9 @@ export async function rankRoomGroups(
       ),
       newNigerianCount: groupStats.newNigerianCount,
       newNigerianPercentage,
-      uniqueInviteLinks: inviteLinksByGroup.get(group.jidRowId)?.size ?? 0,
+      uniqueInviteLinks,
+      novelNigerianCount,
+      novelInviteLinks,
       messagesPerDay: Number(
         ((messagesByGroup.get(group.jidRowId) ?? 0) / observationDays).toFixed(
           2,
@@ -2033,50 +2094,52 @@ export async function rankRoomGroups(
     100,
     ...ranked.map((rank) => rank.nigerianCount),
   );
-  const newNigeriansPerDayRef = Math.max(
+  const novelNigeriansPerDayRef = Math.max(
     3,
-    ...ranked.map((rank) => rank.newNigerianCount / rank.observationDays),
+    ...ranked.map(
+      (rank) => (rank.novelNigerianCount ?? 0) / rank.observationDays,
+    ),
   );
   const messagesPerDayRef = Math.max(
     10,
     ...ranked.map((rank) => rank.messagesPerDay),
   );
-  const windowEquivalentInvites = (rank: (typeof ranked)[number]) =>
-    rank.uniqueInviteLinks * (windowDays / rank.observationDays);
-  const invitesRef = Math.max(5, ...ranked.map(windowEquivalentInvites));
+  const novelInvitesPerDay = (rank: (typeof ranked)[number]) =>
+    (rank.novelInviteLinks ?? 0) / rank.observationDays;
+  const invitesPerDayRef = Math.max(
+    5 / windowDays,
+    ...ranked.map(novelInvitesPerDay),
+  );
   const newMembersConfidencePrior = Math.max(5, Math.min(25, windowDays * 0.7));
   const membersConfidencePrior = 25;
 
-  // Score out of 10 tailored to WAPE's goal of adding clean Nigerian contacts:
-  // 2.8 Audience purity (Bayesian-damped Nigerian %, exponent 1.25)
-  // 2.2 Nigerian contact yield (sub-linear vs room/floor max)
-  // 2.0 Recent Nigerian join rate (sub-linear vs room/floor max)
-  // 1.5 Incoming Nigerian purity (Bayesian-damped new Nigerian %)
-  // 1.0 Group activity (log-scaled messages/day, gated by Nigerian ratio)
-  // 0.5 Group discovery potential (log-scaled unique invites, gated by Nigerian ratio)
-  // Window based components use observationDays, the time since the owner
-  // joined the group capped at the requested window, so a group joined three
-  // days ago is not scored as if it had thirty days to prove itself. Tenures
-  // under seven days use a seven day denominator when the window allows it,
-  // which shrinks very short bursts instead of extrapolating them at full
-  // weight. Groups with an unknown join time, and groups joined at least
-  // one window ago, keep the original window denominators.
+  // Score out of 10 tailored to WAPE's goal of adding net-new Nigerian contacts:
+  // 2.5 Audience purity (Bayesian-damped Nigerian % of identifiable members)
+  // 1.2 Nigerian contact yield (sub-linear vs room/floor max)
+  // 2.8 Recent novel Nigerian join rate (sub-linear vs room/floor max)
+  // 1.2 Incoming Nigerian purity (Bayesian-damped new Nigerian %)
+  // 1.3 Group activity (log-scaled messages/day, gated by Nigerian ratio)
+  // 1.0 Novel invite volume (log-scaled novel invites/day, gated by Nigerian ratio)
   for (const rank of ranked) {
     if (rank.totalMembers <= 0 || rank.nigerianCount <= 0) {
       rank.acceptanceScore = 0;
       continue;
     }
 
+    const identifiableTotal =
+      (rank.identifiableMembers ?? 0) > 0
+        ? rank.identifiableMembers!
+        : rank.totalMembers;
     const nigerianRatio = Math.min(
       1,
-      Math.max(0, rank.nigerianCount / rank.totalMembers),
+      Math.max(0, rank.nigerianCount / identifiableTotal),
     );
-    const newNigerianRatio =
-      rank.newMembers > 0
-        ? Math.min(1, Math.max(0, rank.newNigerianCount / rank.newMembers))
-        : 0;
+    const newNigerianRatio = Math.min(
+      1,
+      Math.max(0, rank.newNigerianPercentage / 100),
+    );
     const purityConfidence =
-      rank.totalMembers / (rank.totalMembers + membersConfidencePrior);
+      identifiableTotal / (identifiableTotal + membersConfidencePrior);
     const effectiveNewMembersPrior =
       rank.tenureDays === null || rank.tenureDays === undefined
         ? newMembersConfidencePrior
@@ -2092,9 +2155,9 @@ export async function rankRoomGroups(
       Math.max(0, rank.nigerianCount) / nigerianCountRef,
       0.7,
     );
-    const newNigerianRate = Math.pow(
-      Math.max(0, rank.newNigerianCount / rank.observationDays) /
-        newNigeriansPerDayRef,
+    const novelNigerianRate = Math.pow(
+      Math.max(0, (rank.novelNigerianCount ?? 0) / rank.observationDays) /
+        novelNigeriansPerDayRef,
       0.65,
     );
     const activitySignal =
@@ -2102,17 +2165,17 @@ export async function rankRoomGroups(
         Math.log1p(messagesPerDayRef)) *
       nigerianRatio;
     const inviteSignal =
-      (Math.log1p(Math.max(0, windowEquivalentInvites(rank))) /
-        Math.log1p(invitesRef)) *
+      (Math.log1p(Math.max(0, novelInvitesPerDay(rank))) /
+        Math.log1p(invitesPerDayRef)) *
       nigerianRatio;
 
     const rawScore =
-      Math.pow(nigerianRatio, 1.25) * purityConfidence * 2.8 +
-      nigerianYield * 2.2 +
-      newNigerianRate * 2.0 +
-      Math.pow(newNigerianRatio, 1.25) * newPurityConfidence * 1.5 +
-      activitySignal * 1.0 +
-      inviteSignal * 0.5;
+      Math.pow(nigerianRatio, 1.25) * purityConfidence * 2.5 +
+      nigerianYield * 1.2 +
+      novelNigerianRate * 2.8 +
+      Math.pow(newNigerianRatio, 1.25) * newPurityConfidence * 1.2 +
+      activitySignal * 1.3 +
+      inviteSignal * 1.0;
 
     rank.acceptanceScore = Number.isFinite(rawScore)
       ? Number(Math.min(10, Math.max(0, rawScore)).toFixed(1))
@@ -2301,8 +2364,10 @@ function rowsHaveNumericFields(rows: object[], fields: string[]): boolean {
 interface ParallelRankRow {
   groupJidRowId: number;
   totalMembers: number;
+  identifiableMembers: number;
   nigerianCount: number;
   newMembers: number;
+  newIdentifiableMembers: number;
   newNigerianCount: number;
   messageCount: number;
   inviteCodes: string[];
@@ -2349,8 +2414,10 @@ async function tryParallelRank(options: {
     !rowsHaveNumericFields(rows, [
       "groupJidRowId",
       "totalMembers",
+      "identifiableMembers",
       "nigerianCount",
       "newMembers",
+      "newIdentifiableMembers",
       "newNigerianCount",
       "messageCount",
     ]) ||

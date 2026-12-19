@@ -917,6 +917,8 @@ export const ROOM_RANK_SORT_FIELDS = [
   "new-nigerian-count",
   "new-nigerian-percent",
   "unique-invite-links",
+  "novel-nigerian",
+  "novel-invites",
   "messages-per-day",
 ] as const;
 
@@ -1010,6 +1012,8 @@ const roomRankSortValues: Record<
   "new-nigerian-count": (rank) => rank.newNigerianCount,
   "new-nigerian-percent": (rank) => rank.newNigerianPercentage,
   "unique-invite-links": (rank) => rank.uniqueInviteLinks,
+  "novel-nigerian": (rank) => rank.novelNigerianCount ?? rank.newNigerianCount,
+  "novel-invites": (rank) => rank.novelInviteLinks ?? rank.uniqueInviteLinks,
   "messages-per-day": (rank) => rank.messagesPerDay,
 };
 
@@ -1093,23 +1097,25 @@ export function printRoomRank(
     "In Group",
     "Members",
     "Nigerian",
-    "Observed Joins",
     "New Nigerian",
-    "Unique Invites",
+    "Novel (N/L)",
     "Msgs/day",
     "Score",
   ];
-  const rows = sortedRanks.map((rank) => ({
-    Group: normalizeRankGroupName(rank.subject),
-    "In Group": formatTenureDays(rank),
-    Members: rank.totalMembers,
-    Nigerian: `${rank.nigerianCount} (${rank.nigerianPercentage.toFixed(1)}%)`,
-    "Observed Joins": `${rank.newMembers} (${rank.joinRatePerDay.toFixed(2)} / day)`,
-    "New Nigerian": `${rank.newNigerianCount} (${rank.newNigerianPercentage.toFixed(1)}%)`,
-    "Unique Invites": rank.uniqueInviteLinks,
-    "Msgs/day": rank.messagesPerDay.toFixed(2),
-    Score: formatAcceptanceScore(rank.acceptanceScore, isProvisional(rank)),
-  }));
+  const rows = sortedRanks.map((rank) => {
+    const novelNums = rank.novelNigerianCount ?? rank.newNigerianCount;
+    const novelLinks = rank.novelInviteLinks ?? rank.uniqueInviteLinks;
+    return {
+      Group: normalizeRankGroupName(rank.subject),
+      "In Group": formatTenureDays(rank),
+      Members: rank.totalMembers,
+      Nigerian: `${rank.nigerianCount} (${rank.nigerianPercentage.toFixed(1)}%)`,
+      "New Nigerian": `${rank.newNigerianCount} (${rank.newNigerianPercentage.toFixed(1)}%)`,
+      "Novel (N/L)": `${novelNums} / ${novelLinks}`,
+      "Msgs/day": rank.messagesPerDay.toFixed(2),
+      Score: formatAcceptanceScore(rank.acceptanceScore, isProvisional(rank)),
+    };
+  });
   const width = process.stdout.columns ?? 80;
   const ansiPattern = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
   const stripAnsi = (value: string) => value.replace(ansiPattern, "");

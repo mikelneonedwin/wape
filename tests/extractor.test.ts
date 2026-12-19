@@ -1261,12 +1261,13 @@ describe("Group and Community Extractor", () => {
     expect(ranks[0]?.joinRatePerDay).toBe(0.07);
     expect(ranks[0]?.newNigerianCount).toBe(1);
     expect(ranks[0]?.newNigerianPercentage).toBe(50);
-    expect(ranks[0]?.uniqueInviteLinks).toBe(2);
+    // The invite posted 60 days ago is outside the 30 day window.
+    expect(ranks[0]?.uniqueInviteLinks).toBe(1);
     expect(ranks[0]?.messagesPerDay).toBe(0.07);
-    expect(ranks[0]?.acceptanceScore).toBe(0.7);
+    expect(ranks[0]?.acceptanceScore).toBe(0.6);
     expect(ranks[1]?.uniqueInviteLinks).toBe(1);
     expect(ranks[1]?.messagesPerDay).toBe(0.03);
-    expect(ranks[1]?.acceptanceScore).toBe(0.6);
+    expect(ranks[1]?.acceptanceScore).toBe(0.5);
   });
 
   it("handles scoring edge cases for tiny groups, large non-Nigerian groups, and stagnant rooms", async () => {
@@ -3053,11 +3054,11 @@ describe("Chat Exporter & Search Service", () => {
       expect(logs.join("\n")).not.toContain(
         "A very long group name that must be shortened to fit the terminal",
       );
-      expect(logs.join("\n")).toContain("Observed Joins");
       expect(logs.join("\n")).toContain("New Nigerian");
       expect(logs.join("\n")).toContain("1234");
       expect(logs.join("\n")).toContain("900 (72.9%)");
-      expect(logs.join("\n")).toContain('"Unique Invites":3');
+      expect(logs.join("\n")).toContain('"New Nigerian":"100 (81.3%)"');
+      expect(logs.join("\n")).toContain('"Novel (N/L)":"100 / 3"');
       expect(logs.join("\n")).toContain('"Msgs/day":"12.50"');
       expect(logs.join("\n")).toContain("8.4");
       expect(logs.join("\n")).toContain('"In Group":"unknown"');
