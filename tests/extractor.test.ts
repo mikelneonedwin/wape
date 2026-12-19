@@ -1243,8 +1243,12 @@ describe("Group and Community Extractor", () => {
     const ranks = await rankRoomGroups(
       db,
       [
-        { jidRowId: 102, subject: "Smaller Group" },
-        { jidRowId: 101, subject: "Larger Group" },
+        {
+          jidRowId: 102,
+          subject: "Smaller Group",
+          communityName: "Campus Community",
+        },
+        { jidRowId: 101, subject: "Larger Group", communityName: null },
       ],
       30,
       nowSeconds * 1000,
@@ -1254,6 +1258,10 @@ describe("Group and Community Extractor", () => {
       "Larger Group",
       "Smaller Group",
     ]);
+    // Community membership rides along so the rank table can colour
+    // community groups differently from pure group chats.
+    expect(ranks[0]?.communityName).toBeNull();
+    expect(ranks[1]?.communityName).toBe("Campus Community");
     expect(ranks[0]?.totalMembers).toBe(3);
     expect(ranks[0]?.nigerianCount).toBe(2);
     expect(ranks[0]?.nigerianPercentage).toBe(66.7);
@@ -3178,6 +3186,97 @@ describe("Chat Exporter & Search Service", () => {
         value: originalColumns,
       });
     }
+  });
+
+  it("leaves communities and provisional groups out of room rank by default", async () => {
+    const { filterRoomRanks } = await import("../src/cli/room-manager");
+    const makeRank = (
+      subject: string,
+      communityName: string | null,
+      tenureDays: number | null,
+    ) => ({
+      groupJidRowId: 1,
+      subject,
+      communityName,
+      totalMembers: 100,
+      nigerianCount: 50,
+      nigerianPercentage: 50,
+      newMembers: 5,
+      joinRatePerDay: 1,
+      newNigerianCount: 2,
+      newNigerianPercentage: 40,
+      uniqueInviteLinks: 0,
+      messagesPerDay: 3,
+      acceptanceScore: 5,
+      tenureDays,
+    });
+    const ranks = [
+      makeRank("Standalone Settled", null, 30),
+      makeRank("Community Settled", "Campus Community", 30),
+      makeRank("Standalone Provisional", null, 3),
+      makeRank("Community Provisional", "Campus Community", 3),
+      makeRank("Standalone Unknown Tenure", null, null),
+    ];
+    const subjects = (filtered: { subject: string }[]) =>
+      filtered.map((rank) => rank.subject);
+
+    expect(subjects(filterRoomRanks(ranks, { days: 30 }))).toEqual([
+      "Standalone Settled",
+      "Standalone Unknown Tenure",
+    ]);
+    expect(
+      subjects(filterRoomRanks(ranks, { days: 30, includeCommunities: true })),
+    ).toEqual([
+      "Standalone Settled",
+      "Community Settled",
+      "Standalone Unknown Tenure",
+    ]);
+    expect(
+      subjects(filterRoomRanks(ranks, { days: 30, includeProvisional: true })),
+    ).toEqual([
+      "Standalone Settled",
+      "Standalone Provisional",
+      "Standalone Unknown Tenure",
+    ]);
+    expect(
+      subjects(
+        filterRoomRanks(ranks, {
+          days: 30,
+          includeCommunities: true,
+          includeProvisional: true,
+        }),
+      ),
+    ).toEqual(ranks.map((rank) => rank.subject));
+  });
+
+  it("names only the missing flags when every rank is filtered out", async () => {
+    const { formatAllRanksHiddenMessage } =
+      await import("../src/cli/room-manager");
+    const base = { roomId: "norm", rankedCount: 12 };
+
+    const bothMissing = formatAllRanksHiddenMessage(base);
+    expect(bothMissing).toContain("all 12 are hidden");
+    expect(bothMissing).toContain(
+      "Pass --include-communities or --include-provisional to include them.",
+    );
+
+    const communitiesIncluded = formatAllRanksHiddenMessage({
+      ...base,
+      includeCommunities: true,
+    });
+    expect(communitiesIncluded).not.toContain("--include-communities");
+    expect(communitiesIncluded).toContain(
+      "Pass --include-provisional to include them.",
+    );
+
+    const provisionalIncluded = formatAllRanksHiddenMessage({
+      ...base,
+      includeProvisional: true,
+    });
+    expect(provisionalIncluded).not.toContain("--include-provisional");
+    expect(provisionalIncluded).toContain(
+      "Pass --include-communities to include them.",
+    );
   });
 
   it("sorts room rank rows by a selected numeric metric and direction", async () => {
