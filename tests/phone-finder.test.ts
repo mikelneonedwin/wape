@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import pc from "picocolors";
 import {
   AdbDeviceError,
   parseAdbDevices,
@@ -704,6 +705,58 @@ describe("rank phone picker ladder", () => {
     ]);
   });
 
+  it("orders tied scores bottom-up so the table numbers never jump", () => {
+    const big = { ...makeRank("Big Group", 5, 30), totalMembers: 300 };
+    const small = { ...makeRank("Small Group", 5, 30), totalMembers: 30 };
+    // The table breaks a tie by members, biggest first, so reading it from
+    // the bottom up puts the smallest group first.
+    expect(
+      sortRanksForPhonePicker([big, small]).map((rank) => rank.subject),
+    ).toEqual(["Small Group", "Big Group"]);
+  });
+
+  it("numbers groups with their row in the printed table, not their picker position", () => {
+    const stripAnsi = (value: string) =>
+      value.replace(
+        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
+        "",
+      );
+    const ranks = [
+      makeRank("High Group", 9.2, 30),
+      makeRank("Low Group", 1.1, 30),
+      makeRank("Mid Group", 5.5, 30),
+    ];
+    const choices = buildRankPickerChoices({
+      ranks: sortRanksForPhonePicker(ranks),
+      locatedGroupIds: new Set(),
+      days: 30,
+    });
+    // The ladder still runs from the lowest score upward, but each number is
+    // the row the group holds in the table, which sorts the best first.
+    expect(
+      choices.map((choice) => stripAnsi(choice.name).split(" ")[0]),
+    ).toEqual(["#3", "#2", "#1"]);
+  });
+
+  it("puts the group tenure right after the picker number", () => {
+    const stripAnsi = (value: string) =>
+      value.replace(
+        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
+        "",
+      );
+    expect(
+      stripAnsi(formatRankChoiceLabel(makeRank("Old Group", 6.9, 30), 0, 30)),
+    ).toContain("#1 30d Old Group");
+    expect(
+      stripAnsi(formatRankChoiceLabel(makeRank("New Group", 6.9, 0.4), 0, 30)),
+    ).toContain("#1 <1d New Group");
+    expect(
+      stripAnsi(
+        formatRankChoiceLabel(makeRank("Unknown Group", 6.9, null), 0, 30),
+      ),
+    ).toContain("#1 unknown Unknown Group");
+  });
+
   it("colours picker numbers and scores with the table tier colours", () => {
     expect(getScoreDisplayColor(9.5)).toBe("green");
     expect(getScoreDisplayColor(7.5)).toBe("white");
@@ -719,7 +772,7 @@ describe("rank phone picker ladder", () => {
     const label = stripAnsi(
       formatRankChoiceLabel(makeRank("Low Group", 1.1, 30), 0, 30),
     );
-    expect(label.startsWith("#1 Low Group")).toBe(true);
+    expect(label.startsWith("#1 30d Low Group")).toBe(true);
     expect(
       stripAnsi(formatRankPosition(makeRank("Low Group", 1.1, 30), 4, 30)),
     ).toBe("#5");
@@ -763,6 +816,11 @@ describe("rank phone picker ladder", () => {
     expect(choices[0]?.disabled).toBeUndefined();
     expect(choices[1]?.disabled).toBe("Already located");
     expect(stripAnsi(choices[1]?.name ?? "")).toContain("already located");
+    // Located groups are struck through so a finished row reads as finished
+    // at a glance; without colour support the dim suffix is the fallback.
+    expect((choices[1]?.name ?? "").includes("\x1b[9m")).toBe(
+      pc.isColorSupported,
+    );
   });
 
   const runPassWithPicks = async (options: {
@@ -858,10 +916,12 @@ describe("rank phone picker ladder", () => {
       highlightedFor: () => true,
     });
     expect(presses).toBe(10);
-    expect(logs).toContain('#1 ✅ Highlighted "Group 1"');
-    expect(logs).toContain('#10 ✅ Highlighted "Group 10"');
+    // The number is the group's row in the rank table, which is sorted the
+    // other way round: the lowest score sits last.
+    expect(logs).toContain('#12 ✅ Highlighted "Group 1"');
+    expect(logs).toContain('#3 ✅ Highlighted "Group 10"');
     expect(logs).toContain("Highlighted 10 groups this sweep:");
-    expect(logs).toContain("#10 Group 10");
+    expect(logs).toContain("#3 Group 10");
     expect(logs).toContain("Highlight limit reached");
     expect(logs).toContain("10 groups brought onto your phone screen");
     expect(logs).toContain("10 highlighted");
@@ -873,7 +933,7 @@ describe("rank phone picker ladder", () => {
       highlightedFor: (targetName) => targetName !== "Group 2",
     });
     expect(presses).toBe(3);
-    expect(logs).toContain("#2");
+    expect(logs).toContain("#11");
     expect(logs).toContain("highlight did not take");
     expect(logs).toContain("3 groups brought onto your phone screen");
     expect(logs).toContain("2 highlighted");

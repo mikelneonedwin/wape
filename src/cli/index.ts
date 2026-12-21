@@ -2368,6 +2368,8 @@ roomCmd
             driver,
             relocate: options?.relocate ?? false,
             scoreMode,
+            sortBy,
+            sortOrder,
           });
         }
       } catch (error) {

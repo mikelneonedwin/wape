@@ -3833,6 +3833,8 @@ describe("Chat Exporter & Search Service", () => {
       expect(logs.join("\n")).toContain('"Msgs/day":"12.50"');
       expect(logs.join("\n")).toContain("8.4");
       expect(logs.join("\n")).toContain('"In Group":"unknown"');
+      // The row number column counts from 1, matching the phone picker.
+      expect(logs.join("\n")).toContain('{"1":{');
       expect(logs.join("\n")).not.toContain("Provisional");
     } finally {
       console.log = originalLog;
