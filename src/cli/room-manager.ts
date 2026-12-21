@@ -937,6 +937,21 @@ export function getAcceptanceScoreTier(score: number): AcceptanceScoreTier {
   return "red";
 }
 
+/**
+ * Phone coverage below which the Nigerian percentage is more guess than
+ * measurement. This is display honesty only: the score itself is unchanged.
+ */
+export const MIN_TRUSTWORTHY_PHONE_COVERAGE = 0.25;
+
+export function hasLowPhoneCoverage(rank: RoomGroupRank): boolean {
+  if (rank.identifiableMembers === undefined) return false;
+  if (rank.totalMembers <= 0) return false;
+  return (
+    rank.identifiableMembers / rank.totalMembers <
+    MIN_TRUSTWORTHY_PHONE_COVERAGE
+  );
+}
+
 export type ScoreDisplayColor = AcceptanceScoreTier | "dim";
 
 /**
@@ -968,11 +983,14 @@ function colorizeScoreText(text: string, color: ScoreDisplayColor): string {
   }
 }
 
-function formatAcceptanceScore(score: number, provisional = false): string {
-  const formatted = score.toFixed(1);
+function formatAcceptanceScore(
+  score: number,
+  options: { provisional?: boolean; lowCoverage?: boolean } = {},
+): string {
+  const marks = `${options.provisional ? "*" : ""}${options.lowCoverage ? "?" : ""}`;
   return colorizeScoreText(
-    provisional ? `${formatted}*` : formatted,
-    getScoreDisplayColor(score, provisional),
+    `${score.toFixed(1)}${marks}`,
+    getScoreDisplayColor(score, options.provisional ?? false),
   );
 }
 
@@ -1137,8 +1155,12 @@ export function formatRankChoiceLabel(
   days: number,
 ): string {
   const provisional = isProvisionalRank(rank, days);
+  const lowCoverage = hasLowPhoneCoverage(rank);
   const position = formatRankPosition(rank, index, days);
-  const score = formatAcceptanceScore(rank.acceptanceScore, provisional);
+  const score = formatAcceptanceScore(rank.acceptanceScore, {
+    provisional,
+    lowCoverage,
+  });
   const tier = getAcceptanceScoreTier(rank.acceptanceScore);
   const tierWord =
     tier === "green"
@@ -1153,7 +1175,10 @@ export function formatRankChoiceLabel(
     rank.communityName,
   );
   const provisionalSuffix = provisional ? pc.yellow(" · * provisional") : "";
-  return `${position} ${subject} ${pc.dim(`· score ${score} (${tierWord}) · ${rank.totalMembers.toLocaleString()} members · ${rank.nigerianPercentage.toFixed(1)}% Nigerian`)}${provisionalSuffix}`;
+  const coverageSuffix = lowCoverage
+    ? pc.yellow(" · ? low phone coverage")
+    : "";
+  return `${position} ${subject} ${pc.dim(`· score ${score} (${tierWord}) · ${rank.totalMembers.toLocaleString()} members · ${rank.nigerianPercentage.toFixed(1)}% Nigerian`)}${provisionalSuffix}${coverageSuffix}`;
 }
 
 export function printRoomRank(
@@ -1190,19 +1215,27 @@ export function printRoomRank(
   const rows = sortedRanks.map((rank) => {
     const novelNums = rank.novelNigerianCount ?? rank.newNigerianCount;
     const novelLinks = rank.novelInviteLinks ?? rank.uniqueInviteLinks;
+    // Only an explicit zero means nothing resolved; older rank data without
+    // the field still prints the percentage it was computed from.
+    const hasResolvedPhones = rank.identifiableMembers !== 0;
     return {
       rank,
       cells: {
         Group: normalizeRankGroupName(rank.subject),
         "In Group": formatTenureDays(rank),
         Members: rank.totalMembers,
-        Nigerian: `${rank.nigerianCount} (${rank.nigerianPercentage.toFixed(1)}%)`,
+        Nigerian: hasResolvedPhones
+          ? `${rank.nigerianCount} (${rank.nigerianPercentage.toFixed(1)}%)`
+          : "n/a",
         "New Nigerian": `${rank.newNigerianCount} (${rank.newNigerianPercentage.toFixed(1)}%)`,
         "Novel (N/L)": `${novelNums} / ${novelLinks}`,
         "Msgs/day": rank.messagesPerDay.toFixed(2),
         "Eff/day": rank.effectiveMessagesPerDay.toFixed(2),
         Spam: `${Math.round(rank.spamShare * 100)}%`,
-        Score: formatAcceptanceScore(rank.acceptanceScore, isProvisional(rank)),
+        Score: formatAcceptanceScore(rank.acceptanceScore, {
+          provisional: isProvisional(rank),
+          lowCoverage: hasLowPhoneCoverage(rank),
+        }),
       },
     };
   });
@@ -1255,6 +1288,13 @@ export function printRoomRank(
     console.log(
       pc.dim(
         `* Provisional (<${provisionalThresholdDays}d in group): score is dimmed until ${provisionalThresholdDays} days of observation.`,
+      ),
+    );
+  }
+  if (sortedRanks.some(hasLowPhoneCoverage)) {
+    console.log(
+      pc.dim(
+        `? Low phone coverage (<${Math.round(MIN_TRUSTWORTHY_PHONE_COVERAGE * 100)}% of members identifiable): the Nigerian percentage and score are uncertain.`,
       ),
     );
   }

@@ -16,7 +16,7 @@ import {
   type Room,
   type RoomRankIgnoreUpdate,
 } from "../services/wape-store";
-import { formatGroupLabel } from "./room-manager";
+import { formatGroupLabel, hasLowPhoneCoverage } from "./room-manager";
 import { searchCheckbox } from "./prompt";
 
 export async function ignoreGroupsInteractive(
@@ -222,7 +222,7 @@ export async function manageRoomRankIgnores(options: {
     const key = group.jidString.trim().toLowerCase();
     const rank = rankByJidRowId.get(group.jidRowId);
     const scoreSuffix = rank
-      ? ` ${pc.dim(`· score ${rank.acceptanceScore.toFixed(1)}`)}`
+      ? ` ${pc.dim(`· score ${rank.acceptanceScore.toFixed(1)}${hasLowPhoneCoverage(rank) ? "?" : ""}`)}`
       : "";
     choices.set(key, {
       name: `${formatGroupLabel(group)}${scoreSuffix}`,
