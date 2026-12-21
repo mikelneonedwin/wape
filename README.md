@@ -347,7 +347,6 @@ Pin a contact once, and every later scan that covers a group they belong to tell
 # Start watching contacts (any accepted Nigerian number spelling)
 wape monitor add 08123456789
 wape monitor add 08123456789 08098765432
-wape pin add 08123456789
 
 # List monitored contacts with known group counts and last sighting
 wape monitor list
