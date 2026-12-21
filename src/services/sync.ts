@@ -4,9 +4,15 @@ import {
   createHash,
   randomBytes,
   randomUUID,
+  scryptSync,
 } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
 import { isIP, type AddressInfo } from "node:net";
 import { hostname, homedir, platform } from "node:os";
 import { sep } from "node:path";
@@ -220,15 +226,7 @@ interface SyncSealedPayload {
   data: string;
 }
 
-interface SyncRequestPayload {
-  v?: number;
-  type?: string;
-  syncHash?: string;
-  nonce?: string;
-  sealed?: SyncSealedPayload;
-}
-
-interface SyncResponsePayload {
+interface SyncEnvelope {
   v: number;
   type: string;
   syncHash: string;
@@ -247,7 +245,7 @@ interface SyncResponseInnerPayload {
   snapshot: SyncSnapshot;
 }
 
-interface SyncServiceAdvertisement {
+interface DiscoveredSyncService {
   host: string;
   port: number;
   addresses?: string[];
@@ -264,25 +262,87 @@ export function getSyncIdHash(syncId: string): string {
     .digest("hex");
 }
 
+export interface SyncSession {
+  syncId: string;
+  syncHash: string;
+  nonce: string;
+}
+
+const SYNC_CIPHER_SALT = "wape-sync-cipher-v1";
+const syncCipherKeys = new Map<string, Buffer>();
+
 function getSyncCipherKey(syncId: string): Buffer {
-  return createHash("sha256")
-    .update(`wape-sync-cipher:${normalizeSyncId(syncId)}`)
-    .digest();
+  const normalized = normalizeSyncId(syncId);
+  const cached = syncCipherKeys.get(normalized);
+  if (cached) return cached;
+  const key = scryptSync(normalized, SYNC_CIPHER_SALT, 32, {
+    N: 2 ** 15,
+    r: 8,
+    p: 1,
+    maxmem: 64 * 1024 * 1024,
+  });
+  syncCipherKeys.set(normalized, key);
+  return key;
 }
 
-function getSyncPayloadAad(syncHash: string, nonce: string): Buffer {
-  return Buffer.from(`${syncHash}:${nonce}`, "utf8");
-}
-
-function sealSyncPayload(
+export function createSyncSession(
   syncId: string,
-  syncHash: string,
-  nonce: string,
+  nonce: string = randomUUID(),
+): SyncSession {
+  const normalized = normalizeSyncId(syncId);
+  return { syncId: normalized, syncHash: getSyncIdHash(normalized), nonce };
+}
+
+function getSyncPayloadAad(session: SyncSession): Buffer {
+  return Buffer.from(`${session.syncHash}:${session.nonce}`, "utf8");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseSyncSealedPayload(value: unknown): SyncSealedPayload | null {
+  if (!isRecord(value)) return null;
+  const { iv, tag, data } = value;
+  if (typeof iv !== "string" || iv.length === 0) return null;
+  if (typeof tag !== "string" || tag.length === 0) return null;
+  if (typeof data !== "string" || data.length === 0) return null;
+  return { iv, tag, data };
+}
+
+function parseSyncEnvelope(
   value: unknown,
+  expected: { type: string; syncHash: string; nonce?: string },
+): SyncEnvelope | null {
+  if (!isRecord(value)) return null;
+  if (value.v !== SYNC_PROTOCOL_VERSION) return null;
+  if (value.type !== expected.type) return null;
+  if (value.syncHash !== expected.syncHash) return null;
+  if (typeof value.nonce !== "string" || value.nonce.length === 0) return null;
+  if (expected.nonce !== undefined && value.nonce !== expected.nonce)
+    return null;
+  const sealed = parseSyncSealedPayload(value.sealed);
+  if (!sealed) return null;
+  return {
+    v: SYNC_PROTOCOL_VERSION,
+    type: expected.type,
+    syncHash: expected.syncHash,
+    nonce: value.nonce,
+    sealed,
+  };
+}
+
+export function sealSyncPayload(
+  session: SyncSession,
+  value: SyncRequestInnerPayload | SyncResponseInnerPayload,
 ): SyncSealedPayload {
   const iv = randomBytes(12);
-  const cipher = createCipheriv("aes-256-gcm", getSyncCipherKey(syncId), iv);
-  cipher.setAAD(getSyncPayloadAad(syncHash, nonce));
+  const cipher = createCipheriv(
+    "aes-256-gcm",
+    getSyncCipherKey(session.syncId),
+    iv,
+  );
+  cipher.setAAD(getSyncPayloadAad(session));
   const data = Buffer.concat([
     cipher.update(JSON.stringify(value), "utf8"),
     cipher.final(),
@@ -294,40 +354,109 @@ function sealSyncPayload(
   };
 }
 
-function isSyncSealedPayload(value: unknown): value is SyncSealedPayload {
-  if (!value || typeof value !== "object") return false;
-  const payload = value as Partial<SyncSealedPayload>;
-  return (
-    typeof payload.iv === "string" &&
-    payload.iv.length > 0 &&
-    typeof payload.tag === "string" &&
-    payload.tag.length > 0 &&
-    typeof payload.data === "string" &&
-    payload.data.length > 0
-  );
-}
-
-function openSyncPayload<T>(
-  syncId: string,
-  syncHash: string,
-  nonce: string,
-  sealed: unknown,
-): T {
-  if (!isSyncSealedPayload(sealed)) {
-    throw new Error("Sync payload is malformed.");
-  }
+export function openSyncPayload(
+  session: SyncSession,
+  sealed: SyncSealedPayload,
+): unknown {
   const decipher = createDecipheriv(
     "aes-256-gcm",
-    getSyncCipherKey(syncId),
+    getSyncCipherKey(session.syncId),
     Buffer.from(sealed.iv, "base64url"),
   );
-  decipher.setAAD(getSyncPayloadAad(syncHash, nonce));
+  decipher.setAAD(getSyncPayloadAad(session));
   decipher.setAuthTag(Buffer.from(sealed.tag, "base64url"));
   const plain = Buffer.concat([
     decipher.update(Buffer.from(sealed.data, "base64url")),
     decipher.final(),
   ]);
-  return JSON.parse(plain.toString("utf8")) as T;
+  return JSON.parse(plain.toString("utf8"));
+}
+
+const SYNC_DATABASE_ARRAY_FIELDS = [
+  "lists",
+  "contacts",
+  "listContacts",
+  "sources",
+  "groups",
+  "contactGroupSources",
+  "rooms",
+  "roomGroups",
+  "savedLinks",
+  "ignoredGroups",
+  "roomRankIgnores",
+  "notedComparisons",
+  "notedComparisonContacts",
+] as const;
+
+const SYNC_DATABASE_OPTIONAL_ARRAY_FIELDS = [
+  "monitoredContacts",
+  "monitorSightings",
+] as const;
+
+function isSyncSnapshot(value: unknown): value is SyncSnapshot {
+  if (!isRecord(value)) return false;
+  if (value.version !== SYNC_PROTOCOL_VERSION) return false;
+  if (typeof value.generatedAt !== "number") return false;
+  const device = value.device;
+  if (!isRecord(device)) return false;
+  if (
+    typeof device.hostname !== "string" ||
+    typeof device.platform !== "string" ||
+    typeof device.nonce !== "string"
+  ) {
+    return false;
+  }
+  const config = value.config;
+  if (!isRecord(config)) return false;
+  if (!isRecord(config.config) || typeof config.updatedAt !== "number") {
+    return false;
+  }
+  const database = value.database;
+  if (!isRecord(database)) return false;
+  for (const field of SYNC_DATABASE_ARRAY_FIELDS) {
+    if (!Array.isArray(database[field])) return false;
+  }
+  for (const field of SYNC_DATABASE_OPTIONAL_ARRAY_FIELDS) {
+    if (database[field] !== undefined && !Array.isArray(database[field])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isSyncReceivedCounts(value: unknown): value is SyncReceivedCounts {
+  if (!isRecord(value)) return false;
+  return Object.values(value).every(
+    (count) =>
+      typeof count === "number" && Number.isInteger(count) && count >= 0,
+  );
+}
+
+function parseSyncRequestInner(value: unknown): SyncRequestInnerPayload | null {
+  if (!isRecord(value)) return null;
+  if (typeof value.hostname !== "string") return null;
+  if (
+    typeof value.httpPort !== "number" ||
+    !Number.isInteger(value.httpPort) ||
+    value.httpPort <= 0 ||
+    value.httpPort > 65535
+  ) {
+    return null;
+  }
+  const snapshot = value.snapshot;
+  if (!isSyncSnapshot(snapshot)) return null;
+  return { hostname: value.hostname, httpPort: value.httpPort, snapshot };
+}
+
+function parseSyncResponseInner(
+  value: unknown,
+): SyncResponseInnerPayload | null {
+  if (!isRecord(value)) return null;
+  const received = value.received;
+  if (!isSyncReceivedCounts(received)) return null;
+  const snapshot = value.snapshot;
+  if (!isSyncSnapshot(snapshot)) return null;
+  return { received, snapshot };
 }
 
 function getConfigSnapshot(): SyncConfigSnapshot {
@@ -1561,90 +1690,84 @@ async function readRequestBody(req: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: { error: string },
+): void {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise((resolve) => server.close(() => resolve()));
+}
+
 async function startSyncServer(options: {
-  syncHash: string;
-  syncId: string;
+  session: SyncSession;
   onRequest: (peer: SyncPeer, received: SyncReceivedCounts) => void;
 }): Promise<Server> {
   const server = createServer((req, res) => {
     void (async () => {
       try {
         if (req.method !== "POST" || req.url !== "/sync") {
-          res.writeHead(404, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "Not found" }));
+          sendJson(res, 404, { error: "Not found" });
           return;
         }
 
         const raw = await readRequestBody(req);
-        let payload: SyncRequestPayload;
+        let parsed: unknown;
         try {
-          payload = JSON.parse(raw.toString("utf-8")) as SyncRequestPayload;
+          parsed = JSON.parse(raw.toString("utf-8"));
         } catch {
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "Invalid JSON" }));
+          sendJson(res, 400, { error: "Invalid JSON" });
           return;
         }
 
-        if (
-          payload.v !== SYNC_PROTOCOL_VERSION ||
-          payload.type !== "wape-sync-request" ||
-          payload.syncHash !== options.syncHash ||
-          typeof payload.nonce !== "string" ||
-          payload.nonce.length === 0 ||
-          !isSyncSealedPayload(payload.sealed)
-        ) {
-          res.writeHead(403, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "Invalid sync request" }));
+        const envelope = parseSyncEnvelope(parsed, {
+          type: "wape-sync-request",
+          syncHash: options.session.syncHash,
+        });
+        if (!envelope) {
+          sendJson(res, 403, { error: "Invalid sync request" });
           return;
         }
 
-        let inner: SyncRequestInnerPayload | null;
+        const requestSession: SyncSession = {
+          ...options.session,
+          nonce: envelope.nonce,
+        };
+        let inner: SyncRequestInnerPayload | null = null;
         try {
-          inner = openSyncPayload<SyncRequestInnerPayload | null>(
-            options.syncId,
-            options.syncHash,
-            payload.nonce,
-            payload.sealed,
+          inner = parseSyncRequestInner(
+            openSyncPayload(requestSession, envelope.sealed),
           );
         } catch {
-          res.writeHead(403, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "Invalid sync request" }));
-          return;
+          inner = null;
         }
-        if (!inner?.snapshot) {
-          res.writeHead(403, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "Invalid sync request" }));
+        if (!inner) {
+          sendJson(res, 403, { error: "Invalid sync request" });
           return;
         }
 
         const applied = applySyncSnapshot(inner.snapshot);
-        const responseSnapshot = createSyncSnapshot();
         const responseInner: SyncResponseInnerPayload = {
           received: applied.received,
-          snapshot: responseSnapshot,
+          snapshot: createSyncSnapshot(),
         };
-        const response: SyncResponsePayload = {
+        const response: SyncEnvelope = {
           v: SYNC_PROTOCOL_VERSION,
           type: "wape-sync-response",
-          syncHash: options.syncHash,
-          nonce: payload.nonce,
-          sealed: sealSyncPayload(
-            options.syncId,
-            options.syncHash,
-            payload.nonce,
-            responseInner,
-          ),
+          syncHash: options.session.syncHash,
+          nonce: envelope.nonce,
+          sealed: sealSyncPayload(requestSession, responseInner),
         };
 
         const peer: SyncPeer = {
           address: req.socket.remoteAddress ?? "unknown",
-          port:
-            typeof inner.httpPort === "number" && inner.httpPort > 0
-              ? inner.httpPort
-              : 0,
-          nonce: payload.nonce,
-          hostname:
-            typeof inner.hostname === "string" ? inner.hostname : undefined,
+          port: inner.httpPort,
+          nonce: envelope.nonce,
+          hostname: inner.hostname,
           source: "request",
         };
 
@@ -1665,12 +1788,12 @@ async function startSyncServer(options: {
     })();
   });
 
-  server.requestTimeout = 30_000;
+  server.requestTimeout = 120_000;
   server.headersTimeout = 10_000;
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(0, "0.0.0.0", () => {
+    server.listen(0, () => {
       server.off("error", reject);
       resolve();
     });
@@ -1684,21 +1807,31 @@ function isLoopbackAddress(address: string): boolean {
   return address === "::1";
 }
 
-function selectServiceAddress(
-  service: SyncServiceAdvertisement,
-): string | null {
-  const addresses = (service.addresses ?? []).filter(
-    (address) => isIP(address) !== 0,
-  );
-  const routable = addresses.filter((address) => !isLoopbackAddress(address));
-  return (
-    routable.find((address) => isIP(address) === 4) ??
-    routable[0] ??
-    addresses[0] ??
-    (typeof service.host === "string" && isIP(service.host) !== 0
-      ? service.host
-      : null)
-  );
+function isLinkLocalAddress(address: string): boolean {
+  return isIP(address) === 6 && /^fe[89ab]/i.test(address);
+}
+
+function addressRank(address: string): number {
+  if (isIP(address) === 4) return isLoopbackAddress(address) ? 2 : 0;
+  if (isLoopbackAddress(address)) return 3;
+  return 1;
+}
+
+export function selectSyncAddresses(service: {
+  addresses?: string[];
+  host?: string;
+}): string[] {
+  const candidates = [...(service.addresses ?? [])];
+  if (service.host && isIP(service.host) !== 0) candidates.push(service.host);
+  return [...new Set(candidates)]
+    .filter(
+      (address) =>
+        isIP(address) !== 0 &&
+        address !== "0.0.0.0" &&
+        address !== "::" &&
+        !isLinkLocalAddress(address),
+    )
+    .sort((a, b) => addressRank(a) - addressRank(b));
 }
 
 function peerSyncUrl(peer: SyncPeer): string {
@@ -1706,11 +1839,11 @@ function peerSyncUrl(peer: SyncPeer): string {
   return `http://${host}:${peer.port}/sync`;
 }
 
-function peerFromService(
-  service: SyncServiceAdvertisement,
+function peersFromService(
+  service: DiscoveredSyncService,
   syncHash: string,
   nonce: string,
-): SyncPeer | null {
+): SyncPeer[] {
   const txt = service.txt ?? {};
   const peerNonce = typeof txt.nonce === "string" ? txt.nonce : "";
   if (
@@ -1722,20 +1855,19 @@ function peerFromService(
     service.port <= 0 ||
     service.port > 65535
   ) {
-    return null;
+    return [];
   }
-  const address = selectServiceAddress(service);
-  if (!address) return null;
-  return {
+  const hostname =
+    typeof txt.host === "string" && txt.host.length > 0
+      ? txt.host
+      : service.host || undefined;
+  return selectSyncAddresses(service).map((address) => ({
     address,
     port: service.port,
     nonce: peerNonce,
-    hostname:
-      typeof txt.host === "string" && txt.host.length > 0
-        ? txt.host
-        : service.host || undefined,
+    hostname,
     source: "discovery",
-  };
+  }));
 }
 
 async function startSyncDiscovery(options: {
@@ -1760,9 +1892,14 @@ async function startSyncDiscovery(options: {
       host: hostname(),
     },
   });
-  const handleService = (service: SyncServiceAdvertisement) => {
-    const peer = peerFromService(service, options.syncHash, options.nonce);
-    if (peer) options.onPeer(peer);
+  const handleService = (service: DiscoveredSyncService) => {
+    for (const peer of peersFromService(
+      service,
+      options.syncHash,
+      options.nonce,
+    )) {
+      options.onPeer(peer);
+    }
   };
   const browser = bonjour.find(
     { type: SYNC_SERVICE_TYPE, protocol: "tcp" },
@@ -1774,14 +1911,24 @@ async function startSyncDiscovery(options: {
   return {
     stop: async () => {
       browser.stop();
-      await new Promise<void>((resolve) => {
-        bonjour.unpublishAll(() => resolve());
-      });
-      await new Promise<void>((resolve) => {
-        bonjour.destroy(() => resolve());
-      });
+      await settleWithin(1000, (done) => bonjour.unpublishAll(done));
+      await settleWithin(1000, (done) => bonjour.destroy(done));
     },
   };
+}
+
+function settleWithin(
+  ms: number,
+  run: (done: () => void) => void,
+): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    run(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
 }
 
 export async function runWapeSync(
@@ -1793,8 +1940,8 @@ export async function runWapeSync(
     throw new Error("Sync ID cannot be empty.");
   }
   const timeoutMs = options.timeoutMs ?? 60_000;
-  const syncHash = getSyncIdHash(syncId);
-  const nonce = randomUUID();
+  const session = createSyncSession(syncId);
+  const { syncHash, nonce } = session;
   const status = options.onStatus ?? (() => {});
 
   const peers = new Map<string, SyncPeer>();
@@ -1838,8 +1985,13 @@ export async function runWapeSync(
     finish(buildResult("responder", incoming.peer, incoming.received));
   };
 
-  const actAsInitiator = async (peer: SyncPeer) => {
-    status(`Connecting to ${peer.hostname ?? peer.address}...`);
+  const candidatePeers = (peerNonce: string) =>
+    Array.from(peers.values())
+      .filter((peer) => peer.nonce === peerNonce)
+      .sort((a, b) => addressRank(a.address) - addressRank(b.address));
+
+  const actAsInitiator = async (target: SyncPeer) => {
+    status(`Connecting to ${target.hostname ?? target.address}...`);
     const innerRequest: SyncRequestInnerPayload = {
       hostname: hostname(),
       httpPort,
@@ -1850,56 +2002,53 @@ export async function runWapeSync(
       type: "wape-sync-request",
       syncHash,
       nonce,
-      sealed: sealSyncPayload(syncId, syncHash, nonce, innerRequest),
-    });
+      sealed: sealSyncPayload(session, innerRequest),
+    } satisfies SyncEnvelope);
     const deadline = startedAt + timeoutMs;
     let lastError: unknown = null;
 
     while (Date.now() < deadline) {
-      try {
-        const remaining = Math.max(deadline - Date.now(), 1);
-        const response = await fetch(peerSyncUrl(peer), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body,
-          signal: AbortSignal.timeout(Math.min(remaining, 30_000)),
-        });
-        if (!response.ok) {
-          throw new Error(`Peer returned HTTP ${response.status}`);
+      for (const peer of candidatePeers(target.nonce)) {
+        try {
+          const remaining = Math.max(deadline - Date.now(), 1);
+          const response = await fetch(peerSyncUrl(peer), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body,
+            signal: AbortSignal.timeout(Math.min(remaining, 120_000)),
+          });
+          if (!response.ok) {
+            throw new Error(`Peer returned HTTP ${response.status}`);
+          }
+          const envelope = parseSyncEnvelope(await response.json(), {
+            type: "wape-sync-response",
+            syncHash,
+            nonce,
+          });
+          if (!envelope) {
+            throw new Error("Peer returned an invalid sync response.");
+          }
+          const innerResponse = parseSyncResponseInner(
+            openSyncPayload(session, envelope.sealed),
+          );
+          if (!innerResponse) {
+            throw new Error("Peer returned an invalid sync response.");
+          }
+          const applied = applySyncSnapshot(innerResponse.snapshot);
+          finish(
+            buildResult(
+              "initiator",
+              peer,
+              applied.received,
+              innerResponse.received,
+            ),
+          );
+          return;
+        } catch (error) {
+          lastError = error;
         }
-        const payload = (await response.json()) as SyncResponsePayload;
-        if (
-          payload.v !== SYNC_PROTOCOL_VERSION ||
-          payload.type !== "wape-sync-response" ||
-          payload.syncHash !== syncHash ||
-          payload.nonce !== nonce ||
-          !isSyncSealedPayload(payload.sealed)
-        ) {
-          throw new Error("Peer returned an invalid sync response.");
-        }
-        const innerResponse = openSyncPayload<SyncResponseInnerPayload | null>(
-          syncId,
-          payload.syncHash,
-          payload.nonce,
-          payload.sealed,
-        );
-        if (!innerResponse?.snapshot || !innerResponse.received) {
-          throw new Error("Peer returned an invalid sync response.");
-        }
-        const applied = applySyncSnapshot(innerResponse.snapshot);
-        finish(
-          buildResult(
-            "initiator",
-            peer,
-            applied.received,
-            innerResponse.received,
-          ),
-        );
-        return;
-      } catch (error) {
-        lastError = error;
-        await sleep(500);
       }
+      await sleep(500);
     }
     fail(
       lastError instanceof Error
@@ -1932,8 +2081,7 @@ export async function runWapeSync(
   try {
     status("Starting local sync listener...");
     server = await startSyncServer({
-      syncHash,
-      syncId,
+      session,
       onRequest: (peer, received) => {
         incomingRequestSettled = true;
         incomingRequest.resolve({ peer, received });
@@ -1951,7 +2099,11 @@ export async function runWapeSync(
         peers.set(`${peer.address}:${peer.nonce}`, peer);
         tryStartRole();
       },
-      onError: fail,
+      onError: (error) => {
+        status(
+          `Discovery warning: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      },
     });
 
     timeout = setTimeout(() => {
@@ -1964,7 +2116,7 @@ export async function runWapeSync(
     if (timeout) clearTimeout(timeout);
     await discovery?.stop();
     if (server) {
-      await new Promise<void>((resolve) => server?.close(() => resolve()));
+      await closeServer(server);
     }
   }
 }
