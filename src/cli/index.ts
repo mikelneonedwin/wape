@@ -2065,8 +2065,7 @@ roomCmd
   )
   .option(
     "-s, --sort-by <field>",
-    "Sort by acceptance-score, strict-acceptance-score, members, nigerian-count, nigerian-percent, new-members, join-rate, new-nigerian-count, new-nigerian-percent, unique-invite-links, or messages-per-day (default: acceptance-score)",
-    "acceptance-score",
+    "Sort by acceptance-score, strict-acceptance-score, members, nigerian-count, nigerian-percent, new-members, join-rate, new-nigerian-count, new-nigerian-percent, unique-invite-links, or messages-per-day (default: acceptance-score, or strict-acceptance-score with --strict)",
   )
   .option(
     "-o, --sort-order <order>",
@@ -2179,11 +2178,12 @@ roomCmd
           process.exit(1);
         }
 
-        const requestedSortBy = options?.sortBy ?? "acceptance-score";
-        const sortBy = ROOM_RANK_SORT_FIELDS.find(
-          (field) => field === requestedSortBy,
-        );
-        if (!sortBy) {
+        const requestedSortBy = options?.sortBy;
+        const sortBy =
+          requestedSortBy === undefined
+            ? undefined
+            : ROOM_RANK_SORT_FIELDS.find((field) => field === requestedSortBy);
+        if (requestedSortBy !== undefined && !sortBy) {
           console.error(
             pc.red(
               `\n❌ Error: --sort-by must be one of: ${ROOM_RANK_SORT_FIELDS.join(", ")}.\n`,
