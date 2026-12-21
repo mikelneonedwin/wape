@@ -46,6 +46,13 @@ import {
   normalizeNigerianPhoneNumber,
 } from "../services/phone";
 import {
+  addMonitoredContacts,
+  checkMonitoredContacts,
+  getMonitoredContacts,
+  removeMonitoredContacts,
+  type MonitorScannedGroup,
+} from "../services/monitor";
+import {
   addGroupsToRoomInteractive,
   createRoomInteractive,
   filterRoomRanks,
@@ -585,6 +592,62 @@ async function handleChatExport(
 }
 
 /**
+ * Shapes a scan's extracted members into the group records the monitor check
+ * reads, falling back to the row ID when a group's metadata is unavailable.
+ */
+function toMonitorGroups(
+  jidRowIds: number[],
+  groupPhonesMap: Map<number, Set<string>>,
+  groupsByJidRowId?: Map<number, GroupSummary>,
+): MonitorScannedGroup[] {
+  return jidRowIds.map((jidRowId) => {
+    const meta = groupsByJidRowId?.get(jidRowId);
+    return {
+      jid: meta?.jidString ?? String(jidRowId),
+      subject: meta?.subject ?? `Group ${jidRowId}`,
+      phones: groupPhonesMap.get(jidRowId) ?? [],
+    };
+  });
+}
+
+/**
+ * Prints a one-time alert for every monitored contact found in a group a
+ * scan just covered that wape had not seen them in before.
+ */
+function printMonitorAlerts(
+  groups: MonitorScannedGroup[],
+  log: (message: string) => void = console.log,
+): void {
+  let alerts: ReturnType<typeof checkMonitoredContacts>;
+  try {
+    alerts = checkMonitoredContacts(groups);
+  } catch (error) {
+    // Monitoring is a side channel: never let it break a scan.
+    log(
+      pc.dim(
+        `Monitor check skipped: ${error instanceof Error ? error.message : String(error)}`,
+      ),
+    );
+    return;
+  }
+  if (alerts.length === 0) return;
+  log("");
+  log(
+    pc.bold(
+      pc.yellow(
+        `🔔 Monitored contact${alerts.length === 1 ? "" : "s"} in new group${alerts.length === 1 ? "" : "s"}:`,
+      ),
+    ),
+  );
+  for (const alert of alerts) {
+    log(
+      `   ${pc.bold(formatPhoneNumber(alert.phone))} just joined ${pc.cyan(`"${alert.groupSubject}"`)}`,
+    );
+  }
+  log("");
+}
+
+/**
  * Execute scan and export on an array of group JID row IDs
  */
 async function executeGroupExport(
@@ -606,6 +669,10 @@ async function executeGroupExport(
     console.log(pc.yellow("No groups selected for scanning."));
     return;
   }
+
+  const groupsByJidRowId = options?.allGroups
+    ? new Map(options.allGroups.map((g) => [g.jidRowId, g]))
+    : undefined;
 
   // Confirmation view - only show for ad-hoc group selections, skip for room scans to keep output concise
   if (!options?.roomContext && !options?.stdout) {
@@ -644,8 +711,12 @@ async function executeGroupExport(
     console.error(
       pc.dim("\nExtracting and sieving unique Nigerian phone numbers..."),
     );
-    const { uniqueNigerianNumbers: uniqueExtracts } =
+    const { uniqueNigerianNumbers: uniqueExtracts, groupCurrentPhonesMap } =
       await extractNigerianNumbersWithGroupMapping(db, targetGroupJids);
+    printMonitorAlerts(
+      toMonitorGroups(targetGroupJids, groupCurrentPhonesMap, groupsByJidRowId),
+      console.error,
+    );
     const sorted = Array.from(uniqueExtracts).sort();
     const adhocFile = getLastAdhocScanFile();
     writeFileSync(
@@ -724,8 +795,12 @@ async function executeGroupExport(
   const {
     uniqueNigerianNumbers: uniqueExtracts,
     groupPhonesMap,
+    groupCurrentPhonesMap,
     groupPhoneFirstSeenMs,
   } = await extractNigerianNumbersWithGroupMapping(db, targetGroupJids);
+  printMonitorAlerts(
+    toMonitorGroups(targetGroupJids, groupCurrentPhonesMap, groupsByJidRowId),
+  );
   const sortedExtracts = Array.from(uniqueExtracts).sort();
   writeFileSync(
     getLastAdhocScanFile(),
@@ -737,9 +812,6 @@ async function executeGroupExport(
 
   // Record provenance in SQLite
   try {
-    const groupsByJidRowId = options?.allGroups
-      ? new Map(options.allGroups.map((g) => [g.jidRowId, g]))
-      : undefined;
     const provenanceGroups: RecordProvenanceGroupItem[] = targetGroupJids.map(
       (jidRowId) => {
         const gMeta = groupsByJidRowId?.get(jidRowId);
@@ -834,6 +906,14 @@ async function scanMultipleRooms(
   );
 
   const groupsByJidRowId = new Map(groups.map((g) => [g.jidRowId, g]));
+  printMonitorAlerts(
+    toMonitorGroups(
+      allActiveJids,
+      extraction.groupCurrentPhonesMap,
+      groupsByJidRowId,
+    ),
+  );
+
   const provenanceGroups: BatchRoomScanProvenanceItem[] = allActiveJids.map(
     (jidRowId) => {
       const gMeta = groupsByJidRowId.get(jidRowId);
@@ -5241,6 +5321,112 @@ const sourceCmd = program
   );
 
 /**
+ * Monitored Contacts (Pins)
+ */
+function handleMonitorAdd(numbers: string[]): void {
+  const result = addMonitoredContacts(numbers);
+  for (const raw of result.invalid) {
+    console.error(pc.red(`\n❌ Invalid Nigerian phone number: '${raw}'`));
+  }
+  for (const phone of result.added) {
+    const known = result.baselineCounts.get(phone) ?? 0;
+    console.log(
+      pc.green(
+        `\n📌 Now monitoring ${pc.bold(formatPhoneNumber(phone))} (${known.toLocaleString()} known group${known === 1 ? "" : "s"} baselined).`,
+      ),
+    );
+  }
+  for (const phone of result.alreadyMonitored) {
+    const known = result.baselineCounts.get(phone) ?? 0;
+    console.log(
+      pc.dim(
+        `\n📌 Already monitoring ${formatPhoneNumber(phone)} (${known.toLocaleString()} known group${known === 1 ? "" : "s"}).`,
+      ),
+    );
+  }
+  if (result.added.length === 0 && result.alreadyMonitored.length === 0) {
+    process.exit(1);
+  }
+}
+
+function handleMonitorRemove(numbers: string[]): void {
+  const result = removeMonitoredContacts(numbers);
+  for (const raw of result.invalid) {
+    console.error(pc.red(`\n❌ Invalid Nigerian phone number: '${raw}'`));
+  }
+  for (const phone of result.removed) {
+    console.log(
+      pc.green(`\n📌 Stopped monitoring ${pc.bold(formatPhoneNumber(phone))}.`),
+    );
+  }
+  for (const phone of result.notMonitored) {
+    console.log(
+      pc.dim(`\n📌 ${formatPhoneNumber(phone)} was not being monitored.`),
+    );
+  }
+  if (result.removed.length === 0 && result.notMonitored.length === 0) {
+    process.exit(1);
+  }
+}
+
+function handleMonitorList(): void {
+  const monitors = getMonitoredContacts();
+  if (monitors.length === 0) {
+    console.log(pc.yellow("\n📌 No monitored contacts yet."));
+    console.log(pc.dim("   Add one with: wape monitor add 08012345678\n"));
+    return;
+  }
+
+  console.log(pc.cyan(`\n📌 MONITORED CONTACTS (${monitors.length})\n`));
+  console.log(
+    pc.bold(`${"Phone".padEnd(16)} ${"Known Groups".padEnd(14)} Last Seen`),
+  );
+  console.log("-".repeat(64));
+  for (const monitor of monitors) {
+    const phone = formatPhoneNumber(monitor.phone);
+    const lastSeen = monitor.lastSeenAt
+      ? new Date(monitor.lastSeenAt).toLocaleString()
+      : pc.dim("never");
+    console.log(
+      `${pc.bold(phone.padEnd(16))} ${String(monitor.knownGroupCount.toLocaleString()).padEnd(14)} ${lastSeen}`,
+    );
+  }
+  console.log(
+    pc.dim(
+      "\nScans report a monitored contact once when they appear in a group wape has not seen them in before.\n",
+    ),
+  );
+}
+
+const monitorCmd = program
+  .command("monitor")
+  .alias("pin")
+  .description(
+    "Watch contacts and get alerted when a scan finds them in a new group",
+  );
+
+monitorCmd
+  .command("add <numbers...>")
+  .description("Start monitoring one or more contacts by phone number")
+  .action((numbers: string[]) => handleMonitorAdd(numbers));
+
+monitorCmd
+  .command("remove <numbers...>")
+  .alias("rm")
+  .description("Stop monitoring one or more contacts")
+  .action((numbers: string[]) => handleMonitorRemove(numbers));
+
+monitorCmd
+  .command("list", { isDefault: true })
+  .alias("ls")
+  .description("Show monitored contacts and the groups known for each")
+  .action(() => handleMonitorList());
+
+monitorCmd.action(() => {
+  monitorCmd.outputHelp();
+});
+
+/**
  * Backward-Compatibility Root Command Aliases (Hidden from help)
  */
 program
@@ -5296,6 +5482,8 @@ function printSyncReceivedCounts(
     ["sources", "Sources"],
     ["groups", "Groups"],
     ["contactGroupSources", "Group contact links"],
+    ["monitoredContacts", "Monitored contacts"],
+    ["monitorSightings", "Monitor sightings"],
     ["rooms", "Rooms"],
     ["roomGroups", "Room groups"],
     ["savedLinks", "Saved links"],
