@@ -2158,6 +2158,15 @@ export interface RoomGroupRank {
   observationDays?: number;
 }
 
+interface GroupRankStats {
+  totalMembers: number;
+  identifiableMembers: number;
+  nigerianCount: number;
+  newMembers: number;
+  newIdentifiableMembers: number;
+  newNigerianCount: number;
+}
+
 export async function rankRoomGroups(
   db: AppDatabase,
   groups: {
@@ -2176,7 +2185,10 @@ export async function rankRoomGroups(
   days = 30,
   nowMs = Date.now(),
   options?: {
-    noveltyByGroup?: Map<number, { novelPhones: number; novelLinks: number }>;
+    noveltyByGroup?: Map<
+      number,
+      { novelPhones: number; novelLinks: number; novelPhoneKeys?: Set<string> }
+    >;
     /**
      * Normalized phone numbers already saved as contacts. Members in this set
      * are not net-new reach, so they are discounted from the audience term.
@@ -2236,17 +2248,7 @@ export async function rankRoomGroups(
     return tenureDays !== undefined && tenureDays < windowDays;
   });
 
-  const stats = new Map<
-    number,
-    {
-      totalMembers: number;
-      identifiableMembers: number;
-      nigerianCount: number;
-      newMembers: number;
-      newIdentifiableMembers: number;
-      newNigerianCount: number;
-    }
-  >();
+  const stats = new Map<number, GroupRankStats>();
 
   for (const groupJidRowId of statsJidRowIds) {
     stats.set(groupJidRowId, {
@@ -2415,114 +2417,30 @@ export async function rankRoomGroups(
     }
   }
 
+  // When the owner recently joined, WhatsApp writes the whole existing
+  // member list in one burst right after the owner's row. Those members were
+  // already in the group, so they are not new joins and must not feed inflow.
+  const burstPhoneKeysByGroup =
+    shortTenureGroupIds.length > 0
+      ? applyBurstAdjustedJoins({
+          db,
+          stats,
+          groupJidRowIds: shortTenureGroupIds,
+          joinedAtByGroup,
+          nowMs,
+          selfJidRowIds,
+        })
+      : new Map<number, Set<string>>();
+
   // The parallel worker already applies per-group observed starts, so this
-  // recount only runs on the sequential fallback path.
+  // message recount only runs on the sequential fallback path.
   if (!parallelRank && shortTenureGroupIds.length > 0) {
-    const shortPlaceholders = shortTenureGroupIds.map(() => "?").join(",");
     const observedStartMsByGroup = new Map<number, number>();
     for (const groupJidRowId of shortTenureGroupIds) {
       const joinedAtMs = joinedAtByGroup.get(groupJidRowId);
       if (joinedAtMs !== undefined) {
         observedStartMsByGroup.set(groupJidRowId, joinedAtMs);
       }
-    }
-
-    try {
-      const participantQuery = `
-    SELECT
-      gpu.group_jid_row_id as groupJidRowId,
-      gpu.user_jid_row_id as userJidRowId,
-      gpu.add_timestamp as addTimestamp,
-      COALESCE(
-        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
-        CASE WHEN pj.server = 's.whatsapp.net' THEN pj.user END
-      ) as phone
-    FROM group_participant_user gpu
-    LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
-    LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
-    LEFT JOIN jid pj ON jm.jid_row_id = pj._id
-    WHERE gpu.group_jid_row_id IN (${shortPlaceholders})
-  `;
-      let participantRows: Iterable<{
-        groupJidRowId: number;
-        userJidRowId: number;
-        addTimestamp: number | null;
-        phone: string | null;
-      }> = [];
-      try {
-        participantRows = db.$client
-          .query(participantQuery)
-          .iterate(...shortTenureGroupIds) as Iterable<{
-          groupJidRowId: number;
-          userJidRowId: number;
-          addTimestamp: number | null;
-          phone: string | null;
-        }>;
-      } catch {
-        const fallbackQuery = `
-      SELECT
-        gpu.group_jid_row_id as groupJidRowId,
-        gpu.user_jid_row_id as userJidRowId,
-        gpu.add_timestamp as addTimestamp,
-        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone
-      FROM group_participant_user gpu
-      LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
-      WHERE gpu.group_jid_row_id IN (${shortPlaceholders})
-    `;
-        participantRows = db.$client
-          .query(fallbackQuery)
-          .iterate(...shortTenureGroupIds) as Iterable<{
-          groupJidRowId: number;
-          userJidRowId: number;
-          addTimestamp: number | null;
-          phone: string | null;
-        }>;
-      }
-
-      const observedJoins = new Map<
-        number,
-        {
-          newMembers: number;
-          newIdentifiableMembers: number;
-          newNigerianCount: number;
-        }
-      >();
-      for (const groupJidRowId of shortTenureGroupIds) {
-        observedJoins.set(groupJidRowId, {
-          newMembers: 0,
-          newIdentifiableMembers: 0,
-          newNigerianCount: 0,
-        });
-      }
-      for (const row of participantRows) {
-        const observedStartMs = observedStartMsByGroup.get(row.groupJidRowId);
-        if (observedStartMs === undefined) continue;
-        if (selfJidRowIds.has(row.userJidRowId)) continue;
-        if (row.addTimestamp === null || !Number.isFinite(row.addTimestamp)) {
-          continue;
-        }
-        const joinedAtMs = timestampToMs(row.addTimestamp);
-        if (joinedAtMs < observedStartMs || joinedAtMs > nowMs) continue;
-        const counts = observedJoins.get(row.groupJidRowId);
-        if (!counts) continue;
-        counts.newMembers++;
-        const hasPhone = row.phone !== null && row.phone.trim().length > 0;
-        if (hasPhone) counts.newIdentifiableMembers++;
-        const isNigerian =
-          hasPhone && normalizeNigerianPhoneNumber(row.phone!) !== null;
-        if (isNigerian) counts.newNigerianCount++;
-      }
-      for (const groupJidRowId of shortTenureGroupIds) {
-        const groupStats = stats.get(groupJidRowId);
-        const counts = observedJoins.get(groupJidRowId);
-        if (groupStats && counts) {
-          groupStats.newMembers = counts.newMembers;
-          groupStats.newIdentifiableMembers = counts.newIdentifiableMembers;
-          groupStats.newNigerianCount = counts.newNigerianCount;
-        }
-      }
-    } catch {
-      // Keep the full window join counts if the observed recount fails
     }
 
     try {
@@ -2650,8 +2568,22 @@ export async function rankRoomGroups(
       observationDaysByGroup.get(statsJidRowId) ?? windowDays;
     const uniqueInviteLinks = inviteLinksByGroup.get(statsJidRowId)?.size ?? 0;
     const novelty = options?.noveltyByGroup?.get(statsJidRowId);
+    const burstPhones = burstPhoneKeysByGroup.get(statsJidRowId);
+    // Novel joiners are a subset of new joiners. For a burst-corrected group,
+    // drop the phones written in the roster burst before capping, so burst
+    // members cannot keep credit as novel joiners. Groups without a burst keep
+    // their ledger count untouched.
     const novelNigerianCount = novelty
-      ? novelty.novelPhones
+      ? burstPhones
+        ? Math.min(
+            novelty.novelPhoneKeys
+              ? Array.from(novelty.novelPhoneKeys).filter(
+                  (phone) => !burstPhones.has(phone),
+                ).length
+              : novelty.novelPhones,
+            groupStats.newNigerianCount,
+          )
+        : novelty.novelPhones
       : groupStats.newNigerianCount;
     const novelInviteLinks = novelty ? novelty.novelLinks : uniqueInviteLinks;
     const conversationMessages = messagesByGroup.get(statsJidRowId) ?? 0;
@@ -2848,6 +2780,167 @@ export async function rankRoomGroups(
       sensitivity: "base",
     });
   });
+}
+
+/**
+ * The gap that ends a roster burst. When the owner joins a group, WhatsApp
+ * writes every existing member row in one tight run, usually within a couple
+ * of seconds. Two seconds keeps a slow write together without swallowing real
+ * joins, which are typically minutes apart.
+ */
+const ROSTER_BURST_GAP_MS = 2_000;
+/**
+ * How soon after the owner's join the first member row must land for the run
+ * to count as a roster burst. A first row much later is a real join.
+ */
+const ROSTER_BURST_START_MS = 60_000;
+
+/**
+ * Recounts joins for groups the owner joined recently, starting after the
+ * roster burst instead of at the join itself. Members written in the burst
+ * were already in the group: they stay in the member totals but are not new
+ * joins, and their rows do not feed the inflow term. Returns the normalized
+ * phones written in each detected burst so joiner novelty can drop them too.
+ */
+function applyBurstAdjustedJoins(options: {
+  db: AppDatabase;
+  stats: Map<number, GroupRankStats>;
+  groupJidRowIds: number[];
+  joinedAtByGroup: Map<number, number>;
+  nowMs: number;
+  selfJidRowIds: Set<number>;
+}): Map<number, Set<string>> {
+  const { db, stats, groupJidRowIds, joinedAtByGroup, nowMs, selfJidRowIds } =
+    options;
+  const placeholders = groupJidRowIds.map(() => "?").join(",");
+  type ParticipantRow = {
+    groupJidRowId: number;
+    userJidRowId: number;
+    addTimestamp: number | null;
+    phone: string | null;
+  };
+  const mainQuery = `
+    SELECT
+      gpu.group_jid_row_id as groupJidRowId,
+      gpu.user_jid_row_id as userJidRowId,
+      gpu.add_timestamp as addTimestamp,
+      COALESCE(
+        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
+        CASE WHEN pj.server = 's.whatsapp.net' THEN pj.user END
+      ) as phone
+    FROM group_participant_user gpu
+    LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+    LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
+    LEFT JOIN jid pj ON jm.jid_row_id = pj._id
+    WHERE gpu.group_jid_row_id IN (${placeholders})
+    ORDER BY gpu.group_jid_row_id, gpu.add_timestamp
+  `;
+  const fallbackQuery = `
+    SELECT
+      gpu.group_jid_row_id as groupJidRowId,
+      gpu.user_jid_row_id as userJidRowId,
+      gpu.add_timestamp as addTimestamp,
+      CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone
+    FROM group_participant_user gpu
+    LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+    WHERE gpu.group_jid_row_id IN (${placeholders})
+    ORDER BY gpu.group_jid_row_id, gpu.add_timestamp
+  `;
+
+  const membersByGroup = new Map<
+    number,
+    { joinedAtMs: number; phone: string | null }[]
+  >();
+  try {
+    let rows: Iterable<ParticipantRow>;
+    try {
+      rows = db.$client
+        .query(mainQuery)
+        .iterate(...groupJidRowIds) as Iterable<ParticipantRow>;
+    } catch {
+      rows = db.$client
+        .query(fallbackQuery)
+        .iterate(...groupJidRowIds) as Iterable<ParticipantRow>;
+    }
+    for (const row of rows) {
+      if (selfJidRowIds.has(row.userJidRowId)) continue;
+      if (row.addTimestamp === null || !Number.isFinite(row.addTimestamp)) {
+        continue;
+      }
+      const ownerJoinedAtMs = joinedAtByGroup.get(row.groupJidRowId);
+      if (ownerJoinedAtMs === undefined) continue;
+      const memberJoinedAtMs = timestampToMs(row.addTimestamp);
+      if (memberJoinedAtMs < ownerJoinedAtMs || memberJoinedAtMs > nowMs) {
+        continue;
+      }
+      const members = membersByGroup.get(row.groupJidRowId);
+      if (members) {
+        members.push({ joinedAtMs: memberJoinedAtMs, phone: row.phone });
+      } else {
+        membersByGroup.set(row.groupJidRowId, [
+          { joinedAtMs: memberJoinedAtMs, phone: row.phone },
+        ]);
+      }
+    }
+  } catch {
+    // Keep the counts from the main scan if the participant rows are unreadable.
+    return new Map();
+  }
+
+  const burstPhoneKeysByGroup = new Map<number, Set<string>>();
+  for (const [groupJidRowId, members] of membersByGroup) {
+    const groupStats = stats.get(groupJidRowId);
+    const ownerJoinedAtMs = joinedAtByGroup.get(groupJidRowId);
+    if (!groupStats || ownerJoinedAtMs === undefined) continue;
+    members.sort((a, b) => a.joinedAtMs - b.joinedAtMs);
+    const batchTimes: number[] = [];
+    for (const member of members) {
+      if (
+        batchTimes.length === 0 ||
+        batchTimes[batchTimes.length - 1] !== member.joinedAtMs
+      ) {
+        batchTimes.push(member.joinedAtMs);
+      }
+    }
+    let burstEndMs = ownerJoinedAtMs;
+    if (
+      batchTimes.length > 0 &&
+      batchTimes[0]! - ownerJoinedAtMs <= ROSTER_BURST_START_MS
+    ) {
+      burstEndMs = batchTimes[0]!;
+      for (let i = 1; i < batchTimes.length; i++) {
+        if (batchTimes[i]! - batchTimes[i - 1]! > ROSTER_BURST_GAP_MS) break;
+        burstEndMs = batchTimes[i]!;
+      }
+    }
+    let newMembers = 0;
+    let newIdentifiableMembers = 0;
+    let newNigerianCount = 0;
+    for (const member of members) {
+      if (member.joinedAtMs <= burstEndMs) continue;
+      newMembers++;
+      if (member.phone !== null && member.phone.trim().length > 0) {
+        newIdentifiableMembers++;
+        if (normalizeNigerianPhoneNumber(member.phone) !== null) {
+          newNigerianCount++;
+        }
+      }
+    }
+    groupStats.newMembers = newMembers;
+    groupStats.newIdentifiableMembers = newIdentifiableMembers;
+    groupStats.newNigerianCount = newNigerianCount;
+    if (burstEndMs > ownerJoinedAtMs) {
+      const burstPhones = new Set<string>();
+      for (const member of members) {
+        if (member.joinedAtMs > burstEndMs) break;
+        if (member.phone === null) continue;
+        const normalized = normalizeNigerianPhoneNumber(member.phone);
+        if (normalized) burstPhones.add(normalized);
+      }
+      burstPhoneKeysByGroup.set(groupJidRowId, burstPhones);
+    }
+  }
+  return burstPhoneKeysByGroup;
 }
 
 /**

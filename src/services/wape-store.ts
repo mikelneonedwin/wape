@@ -2648,6 +2648,11 @@ export function saveLinks(
 export interface GroupNoveltyCounts {
   novelPhones: number;
   novelLinks: number;
+  /**
+   * The phone keys behind novelPhones. Callers that must remove a roster
+   * burst from the novelty credit need the keys, not just the count.
+   */
+  novelPhoneKeys?: Set<string>;
 }
 
 export function isGroupContributionsBackfilled(): boolean {
@@ -2666,7 +2671,11 @@ export function getGroupNoveltyCounts(
   const result = new Map<string, GroupNoveltyCounts>();
   if (groupJids.length === 0) return result;
   for (const jid of groupJids) {
-    result.set(jid, { novelPhones: 0, novelLinks: 0 });
+    result.set(jid, {
+      novelPhones: 0,
+      novelLinks: 0,
+      novelPhoneKeys: new Set(),
+    });
   }
 
   const db = getWapeDb();
@@ -2676,23 +2685,26 @@ export function getGroupNoveltyCounts(
     const placeholders = chunk.map(() => "?").join(",");
     const rows = db
       .query(
-        `SELECT group_jid as groupJid, item_kind as itemKind, COUNT(*) as cnt
+        `SELECT group_jid as groupJid, item_kind as itemKind, item_key as itemKey
          FROM group_contributions
          WHERE group_jid IN (${placeholders})
            AND produced_at >= ?
-           AND produced_at <= ?
-         GROUP BY group_jid, item_kind`,
+           AND produced_at <= ?`,
       )
       .all(...chunk, cutoffMs, nowMs) as {
       groupJid: string;
       itemKind: string;
-      cnt: number;
+      itemKey: string;
     }[];
     for (const row of rows) {
       const entry = result.get(row.groupJid);
       if (!entry) continue;
-      if (row.itemKind === "phone") entry.novelPhones = row.cnt;
-      else if (row.itemKind === "link") entry.novelLinks = row.cnt;
+      if (row.itemKind === "phone") {
+        entry.novelPhones++;
+        entry.novelPhoneKeys?.add(row.itemKey);
+      } else if (row.itemKind === "link") {
+        entry.novelLinks++;
+      }
     }
   }
   return result;

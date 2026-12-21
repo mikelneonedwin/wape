@@ -2349,6 +2349,196 @@ describe("Group and Community Extractor", () => {
     expect(weekNewGroup.uniqueInviteLinks).toBe(1);
   });
 
+  it("does not count the roster burst right after the owner joins as new members", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+
+    const jidValues = [`(1, '2348011111111', 's.whatsapp.net', 11)`];
+    for (let i = 2; i <= 18; i++) {
+      jidValues.push(
+        `(${i}, '23480${String(i).padStart(8, "0")}', 's.whatsapp.net', NULL)`,
+      );
+    }
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server, type) VALUES ${jidValues.join(",")};`,
+    );
+
+    const nowSeconds = 1_800_000_000;
+    const joinedSeconds = nowSeconds - 4 * 24 * 60 * 60;
+    const burstFirstMs = (joinedSeconds + 2) * 1000;
+    const laterSeconds = nowSeconds - 1 * 24 * 60 * 60;
+    const values: string[] = [];
+    // Burst Only: owner plus ten members written in the join burst.
+    values.push(`(301, 1, ${joinedSeconds * 1000})`);
+    for (let i = 2; i <= 11; i++)
+      values.push(`(301, ${i}, ${burstFirstMs + i})`);
+    // Burst Then Joins: the same burst plus two genuine joins a day ago.
+    values.push(`(302, 1, ${joinedSeconds * 1000})`);
+    for (let i = 2; i <= 11; i++)
+      values.push(`(302, ${i}, ${burstFirstMs + i})`);
+    values.push(`(302, 12, ${laterSeconds})`);
+    values.push(`(302, 13, ${laterSeconds})`);
+    // Real Growth: no burst near the join, five joins a day ago.
+    values.push(`(303, 1, ${joinedSeconds * 1000})`);
+    for (let i = 2; i <= 6; i++) values.push(`(303, ${i}, ${laterSeconds})`);
+    // Late First Row: one join five minutes after the owner, outside the
+    // burst start window, so it still counts.
+    values.push(`(304, 1, ${joinedSeconds * 1000})`);
+    values.push(`(304, 7, ${(joinedSeconds + 300) * 1000})`);
+    // Boundary Group: a 2,000 ms gap stays in the burst, 2,001 ms ends it.
+    values.push(`(305, 1, ${joinedSeconds * 1000})`);
+    values.push(`(305, 8, ${joinedSeconds * 1000 + 2000})`);
+    values.push(`(305, 9, ${joinedSeconds * 1000 + 4000})`);
+    values.push(`(305, 10, ${joinedSeconds * 1000 + 6001})`);
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id, add_timestamp) VALUES ${values.join(",")};`,
+    );
+
+    sqlite.run(`
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (401, 301, 'Burst Only', 0),
+        (402, 302, 'Burst Then Joins', 0),
+        (403, 303, 'Real Growth', 0),
+        (404, 304, 'Late First Row', 0),
+        (405, 305, 'Boundary Group', 0);
+    `);
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 301, subject: "Burst Only" },
+        { jidRowId: 302, subject: "Burst Then Joins" },
+        { jidRowId: 303, subject: "Real Growth" },
+        { jidRowId: 304, subject: "Late First Row" },
+        { jidRowId: 305, subject: "Boundary Group" },
+      ],
+      30,
+      nowSeconds * 1000,
+    );
+    const bySubject = (subject: string) =>
+      ranks.find((rank) => rank.subject === subject)!;
+
+    // The ten burst rows are real members, but they joined with the owner.
+    const burstOnly = bySubject("Burst Only");
+    expect(burstOnly.totalMembers).toBe(11);
+    expect(burstOnly.nigerianCount).toBe(11);
+    expect(burstOnly.newMembers).toBe(0);
+    expect(burstOnly.newNigerianCount).toBe(0);
+    expect(burstOnly.joinRatePerDay).toBe(0);
+    expect(burstOnly.acceptanceScore).toBeLessThan(1);
+
+    const burstThenJoins = bySubject("Burst Then Joins");
+    expect(burstThenJoins.newMembers).toBe(2);
+    expect(burstThenJoins.newNigerianCount).toBe(2);
+
+    expect(bySubject("Real Growth").newMembers).toBe(5);
+    expect(bySubject("Late First Row").newMembers).toBe(1);
+    expect(bySubject("Boundary Group").newMembers).toBe(1);
+  });
+
+  it("drops burst members from joiner novelty and keeps real novel joiners", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+
+    const jidValues = [`(1, '2348011111111', 's.whatsapp.net', 11)`];
+    for (let i = 2; i <= 13; i++) {
+      jidValues.push(
+        `(${i}, '23480${String(i).padStart(8, "0")}', 's.whatsapp.net', NULL)`,
+      );
+    }
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server, type) VALUES ${jidValues.join(",")};`,
+    );
+
+    const nowSeconds = 1_800_000_000;
+    const joinedSeconds = nowSeconds - 4 * 24 * 60 * 60;
+    const burstFirstMs = (joinedSeconds + 2) * 1000;
+    const laterSeconds = nowSeconds - 1 * 24 * 60 * 60;
+    const values: string[] = [];
+    for (const gid of [306, 307]) {
+      values.push(`(${gid}, 1, ${joinedSeconds * 1000})`);
+      for (let i = 2; i <= 11; i++) {
+        values.push(`(${gid}, ${i}, ${burstFirstMs + i})`);
+      }
+      values.push(`(${gid}, 12, ${laterSeconds})`);
+      values.push(`(${gid}, 13, ${laterSeconds})`);
+    }
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id, add_timestamp) VALUES ${values.join(",")};`,
+    );
+    sqlite.run(`
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (406, 306, 'Novel After Burst', 0),
+        (407, 307, 'Novel In Burst', 0);
+    `);
+
+    const db = drizzle({ client: sqlite, schema });
+    // Both groups have two novel phones. In the first they belong to the two
+    // real joiners; in the second they belong to burst members, so they must
+    // not survive as joiner novelty.
+    const noveltyByGroup = new Map([
+      [
+        306,
+        {
+          novelPhones: 2,
+          novelLinks: 0,
+          novelPhoneKeys: new Set(["+2348000000012", "+2348000000013"]),
+        },
+      ],
+      [
+        307,
+        {
+          novelPhones: 2,
+          novelLinks: 0,
+          novelPhoneKeys: new Set(["+2348000000002", "+2348000000003"]),
+        },
+      ],
+    ]);
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 306, subject: "Novel After Burst" },
+        { jidRowId: 307, subject: "Novel In Burst" },
+      ],
+      30,
+      nowSeconds * 1000,
+      { noveltyByGroup },
+    );
+
+    const afterBurst = ranks.find(
+      (rank) => rank.subject === "Novel After Burst",
+    )!;
+    const inBurst = ranks.find((rank) => rank.subject === "Novel In Burst")!;
+    expect(afterBurst.newMembers).toBe(2);
+    expect(inBurst.newMembers).toBe(2);
+    expect(afterBurst.novelNigerianCount).toBe(2);
+    expect(inBurst.novelNigerianCount).toBe(0);
+    expect(afterBurst.acceptanceScore).toBeGreaterThan(inBurst.acceptanceScore);
+  });
+
   it("resolves owner tenure from the props phone when no type 11 row exists", async () => {
     const { Database } = await import("bun:sqlite");
     const { drizzle } = await import("drizzle-orm/bun-sqlite");
