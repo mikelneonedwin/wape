@@ -1,6 +1,6 @@
-import type { AppConfig } from "../wape-store";
+import { type AppConfig } from "../wape-store";
 
-export const SYNC_PROTOCOL_VERSION = 2;
+export const SYNC_PROTOCOL_VERSION = 3;
 
 export interface SyncListRecord {
   name: string;
@@ -169,7 +169,7 @@ export interface SyncPeer {
   port: number;
   nonce: string;
   hostname?: string;
-  source: "beacon" | "request";
+  source: "discovery" | "request";
 }
 
 export interface SyncRunResult {

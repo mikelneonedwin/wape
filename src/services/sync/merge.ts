@@ -6,14 +6,14 @@ import {
   saveAppConfig,
   type AppConfig,
 } from "../wape-store";
-import { fromPortableComparisonKey, getConfigSnapshot } from "./snapshot";
 import {
   SYNC_PROTOCOL_VERSION,
-  type SyncApplyResult,
   type SyncConfigSnapshot,
-  type SyncReceivedCounts,
   type SyncSnapshot,
+  type SyncReceivedCounts,
+  type SyncApplyResult,
 } from "./types";
+import { getConfigSnapshot, fromPortableComparisonKey } from "./snapshot";
 
 function sourceKey(type: string, label: string): string {
   return JSON.stringify([type, label]);

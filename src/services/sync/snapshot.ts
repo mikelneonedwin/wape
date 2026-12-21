@@ -1,9 +1,4 @@
-import {
-  createHash,
-  createHmac,
-  randomUUID,
-  timingSafeEqual,
-} from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { hostname, homedir, platform } from "node:os";
 import { sep } from "node:path";
@@ -30,33 +25,6 @@ export function getSyncIdHash(syncId: string): string {
     .digest("hex");
 }
 
-export function getSyncProofForJson(
-  syncId: string,
-  nonce: string,
-  snapshotJson: string,
-): string {
-  return createHmac("sha256", normalizeSyncId(syncId))
-    .update(`${nonce}:${snapshotJson}`)
-    .digest("hex");
-}
-
-export function getSyncProof(
-  syncId: string,
-  nonce: string,
-  snapshot: unknown,
-): string {
-  return getSyncProofForJson(syncId, nonce, JSON.stringify(snapshot));
-}
-
-export function syncProofsEqual(left: string, right: string): boolean {
-  const leftBuffer = Buffer.from(left);
-  const rightBuffer = Buffer.from(right);
-  return (
-    leftBuffer.length === rightBuffer.length &&
-    timingSafeEqual(leftBuffer, rightBuffer)
-  );
-}
-
 export function getConfigSnapshot(): SyncConfigSnapshot {
   const config = getAppConfig();
   const file = getWapeConfigFile();
@@ -72,7 +40,9 @@ export function getConfigSnapshot(): SyncConfigSnapshot {
 }
 
 const PORTABLE_LISTS_PREFIX = "wape://lists/";
+
 const PORTABLE_HOME_PREFIX = "wape://home/";
+
 const PORTABLE_USERHOME_PREFIX = "wape://userhome/";
 
 function encodePortablePath(path: string): string {

@@ -26,4 +26,11 @@ export type {
 } from "./sync/types";
 export { applySyncSnapshot } from "./sync/merge";
 export { createSyncSnapshot, getSyncIdHash } from "./sync/snapshot";
-export { runWapeSync } from "./sync/transport";
+export type { SyncSession } from "./sync/transport";
+export {
+  createSyncSession,
+  openSyncPayload,
+  runWapeSync,
+  sealSyncPayload,
+  selectSyncAddresses,
+} from "./sync/transport";
