@@ -2134,6 +2134,11 @@ export interface RoomGroupRank {
   /** Share of conversation messages that look like spam, from 0 to 1. */
   spamShare: number;
   acceptanceScore: number;
+  /**
+   * The same score with members already saved as contacts removed from
+   * audience reach. Equal to acceptanceScore when no saved corpus is given.
+   */
+  strictAcceptanceScore?: number;
   joinedAtMs?: number | null;
   tenureDays?: number | null;
   observationDays?: number;
@@ -2156,6 +2161,12 @@ export async function rankRoomGroups(
   nowMs = Date.now(),
   options?: {
     noveltyByGroup?: Map<number, { novelPhones: number; novelLinks: number }>;
+    /**
+     * Normalized phone numbers already saved as contacts. Members in this set
+     * are not net-new reach, so they are discounted from the audience term.
+     * The displayed Nigerian percentage stays raw.
+     */
+    savedPhones?: Set<string>;
   },
 ): Promise<RoomGroupRank[]> {
   if (groups.length === 0) return [];
@@ -2536,6 +2547,52 @@ export async function rankRoomGroups(
     }
   }
 
+  // Members already saved as contacts should not count as reach again. The
+  // saved corpus lives in another database, so intersect it here in one query
+  // for the whole room rather than one query per member.
+  const savedNigerianCountByStatsJid = new Map<number, number>();
+  const savedPhones = options?.savedPhones;
+  if (savedPhones && savedPhones.size > 0) {
+    const query = `
+    SELECT
+      gpu.group_jid_row_id as groupJidRowId,
+      COALESCE(
+        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END,
+        CASE WHEN pj.server = 's.whatsapp.net' THEN pj.user END
+      ) as phone
+    FROM group_participant_user gpu
+    LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+    LEFT JOIN jid_map jm ON j._id = jm.lid_row_id
+    LEFT JOIN jid pj ON jm.jid_row_id = pj._id
+    WHERE gpu.group_jid_row_id IN (${placeholders})
+  `;
+    let rows: { groupJidRowId: number; phone: string | null }[] = [];
+    try {
+      rows = db.$client.query(query).all(...statsJidRowIds) as typeof rows;
+    } catch {
+      const fallbackQuery = `
+      SELECT
+        gpu.group_jid_row_id as groupJidRowId,
+        CASE WHEN j.server = 's.whatsapp.net' THEN j.user END as phone
+      FROM group_participant_user gpu
+      LEFT JOIN jid j ON gpu.user_jid_row_id = j._id
+      WHERE gpu.group_jid_row_id IN (${placeholders})
+    `;
+      rows = db.$client
+        .query(fallbackQuery)
+        .all(...statsJidRowIds) as typeof rows;
+    }
+    for (const row of rows) {
+      if (!row.phone) continue;
+      const normalized = normalizeNigerianPhoneNumber(row.phone);
+      if (!normalized || !savedPhones.has(normalized)) continue;
+      savedNigerianCountByStatsJid.set(
+        row.groupJidRowId,
+        (savedNigerianCountByStatsJid.get(row.groupJidRowId) ?? 0) + 1,
+      );
+    }
+  }
+
   const ranked = groups.map((group) => {
     const statsJidRowId = statsJidByGroup.get(group.jidRowId) ?? group.jidRowId;
     const groupStats = stats.get(statsJidRowId)!;
@@ -2614,126 +2671,142 @@ export async function rankRoomGroups(
         : undefined,
       spamShare,
       acceptanceScore: 0,
+      strictAcceptanceScore: 0,
       joinedAtMs,
       tenureDays: tenureDays === null ? null : Number(tenureDays.toFixed(1)),
       observationDays: Number(observationDays.toFixed(1)),
     };
   });
-  const nigerianCountRef = Math.max(
-    100,
-    ...ranked.map((rank) => rank.nigerianCount),
-  );
-  const novelNigeriansPerDayRef = Math.max(
-    3,
-    ...ranked.map(
-      (rank) => (rank.novelNigerianCount ?? 0) / rank.observationDays,
-    ),
-  );
-  // References come from credible traffic, so a spam-blasted group cannot
-  // raise the bar for everyone else. The claimant is still discounted by its
-  // own spam share below.
-  const messagesPerDayRef = Math.max(
-    10,
-    ...ranked.map((rank) => rank.effectiveMessagesPerDay),
-  );
+  // Absolute reference scales instead of room maxima: a score has to mean the
+  // same thing in every room, and one outlier group must not compress everyone
+  // else. Each scale is the value that earns half of its component, chosen
+  // from capacity arguments (how many people one person can actually work
+  // through) rather than from the best group currently in the room.
+  const reachHalfSaturation = 100;
+  const flowHalfSaturation = 0.5;
+  const activityHalfSaturation = 20;
+  const inviteHalfSaturation = 0.2;
+  const purityPrior = 25;
+  const priorPurity = 0.5;
+  // Recent joiners are more novel than incumbents, who have had longer to be
+  // seen in other groups. The joiner novelty rate is therefore shrunk toward a
+  // lower incumbent rate before it discounts the current stock.
+  const noveltyPriorJoiners = 20;
+  const priorNoveltyRate = 0.35;
+  const flowPseudoDays = 3;
+  const flowPseudoRate = 0.5;
+  // A backup without sender attribution cannot tell one blaster from ten
+  // sharers. Rather than silently dropping the cap, keep half the volume.
+  const missingSenderDiscount = 0.5;
+  const saturate = (value: number, halfSaturation: number) =>
+    Math.max(0, value) / (Math.max(0, value) + halfSaturation);
+  const smoothstep = (edge0: number, edge1: number, value: number) => {
+    const t = Math.min(1, Math.max(0, (value - edge0) / (edge1 - edge0)));
+    return t * t * (3 - 2 * t);
+  };
+
   const novelInvitesPerDay = (rank: (typeof ranked)[number]) => {
     const novel = rank.novelInviteLinks ?? 0;
     const diverse = rank.inviteSenderCount;
     // One sender can produce many "novel" links, so a sender count, when the
     // backup can attribute senders, caps how much invite volume is credible.
-    return (
-      (diverse === undefined ? novel : Math.min(novel, diverse)) /
-      rank.observationDays
-    );
+    const credible =
+      diverse === undefined
+        ? novel * missingSenderDiscount
+        : Math.min(novel, diverse);
+    return credible / rank.observationDays;
   };
   const credibleInvitesPerDay = (rank: (typeof ranked)[number]) =>
     novelInvitesPerDay(rank) * (1 - rank.spamShare);
-  const invitesPerDayRef = Math.max(
-    5 / windowDays,
-    ...ranked.map(credibleInvitesPerDay),
-  );
-  const newMembersConfidencePrior = Math.max(5, Math.min(25, windowDays * 0.7));
-  const membersConfidencePrior = 25;
 
-  // Score out of 10 tailored to WAPE's goal of adding net-new Nigerian contacts:
-  // 2.5 Audience purity (Bayesian-damped Nigerian % of identifiable members)
-  // 1.2 Nigerian contact yield (sub-linear vs room/floor max)
-  // 2.8 Recent novel Nigerian join rate (sub-linear vs room/floor max)
-  // 1.2 Incoming Nigerian purity (Bayesian-damped new Nigerian %)
-  // 1.3 Group activity (log-scaled conversation messages/day, gated by
-  // Nigerian ratio and discounted by the burst-spam share)
-  // 1.0 Novel invite volume (log-scaled novel invites/day, capped by the
-  // number of distinct members sharing them, gated by Nigerian ratio)
+  // Score out of 10 for WAPE's goal of adding net-new Nigerian contacts. Four
+  // independent ideas rather than six overlapping ones:
+  // 3.5 Audience: saturating reach of novelty-discounted Nigerian stock.
+  // 4.0 Fresh inflow: exposure-shrunk novel Nigerian joins per day, times the
+  //     damped share of recent joiners that are Nigerian.
+  // 1.5 Liveness: saturating effective conversation.
+  // 1.0 Invite reach: saturating credible invite volume.
+  // The Nigerian share is a single gate with a plateau, applied once to the
+  // whole score: 30% purity is a bad experience even with many Nigerians,
+  // while 85% and 98% barely differ. There is no hard zero: a group with
+  // hidden phones is scored at the prior with low confidence, while a group
+  // observed to have no Nigerians earns almost nothing.
   for (const rank of ranked) {
-    if (rank.totalMembers <= 0 || rank.nigerianCount <= 0) {
+    if (rank.totalMembers <= 0) {
       rank.acceptanceScore = 0;
       continue;
     }
 
-    const identifiableTotal =
-      (rank.identifiableMembers ?? 0) > 0
-        ? rank.identifiableMembers!
-        : rank.totalMembers;
-    const nigerianRatio = Math.min(
+    const statsJidRowId =
+      statsJidByGroup.get(rank.groupJidRowId) ?? rank.groupJidRowId;
+    const savedNigerianCount =
+      savedNigerianCountByStatsJid.get(statsJidRowId) ?? 0;
+    const identifiableTotal = rank.identifiableMembers ?? 0;
+    const hiddenMembers = Math.max(0, rank.totalMembers - identifiableTotal);
+    const purityPosterior = Math.min(
       1,
-      Math.max(0, rank.nigerianCount / identifiableTotal),
+      Math.max(
+        0,
+        (rank.nigerianCount + purityPrior * priorPurity) /
+          (identifiableTotal + purityPrior),
+      ),
     );
-    const newNigerianRatio = Math.min(
+    const noveltyRate = Math.min(
       1,
-      Math.max(0, rank.newNigerianPercentage / 100),
+      Math.max(
+        0,
+        ((rank.novelNigerianCount ?? 0) +
+          noveltyPriorJoiners * priorNoveltyRate) /
+          (rank.newNigerianCount + noveltyPriorJoiners),
+      ),
     );
-    const purityConfidence =
-      identifiableTotal / (identifiableTotal + membersConfidencePrior);
-    const effectiveNewMembersPrior =
-      rank.tenureDays === null || rank.tenureDays === undefined
-        ? newMembersConfidencePrior
-        : Math.max(
-            2,
-            Math.min(newMembersConfidencePrior, rank.observationDays * 0.7),
-          );
-    const newPurityConfidence =
-      rank.newMembers > 0
-        ? rank.newMembers / (rank.newMembers + effectiveNewMembersPrior)
-        : 0;
-    const nigerianYield = Math.pow(
-      Math.max(0, rank.nigerianCount) / nigerianCountRef,
-      0.7,
+    // Hidden members are expected to look like the group's posterior, so they
+    // contribute their expected count instead of nothing. The normal score
+    // credits the whole expected pool; the strict score first removes members
+    // whose numbers are already saved as contacts.
+    const expectedNigerianCount =
+      rank.nigerianCount + hiddenMembers * purityPosterior;
+    const strictNigerianCount =
+      Math.max(0, rank.nigerianCount - savedNigerianCount) +
+      hiddenMembers * purityPosterior;
+    const novelStock = expectedNigerianCount * noveltyRate;
+    const strictNovelStock = strictNigerianCount * noveltyRate;
+    const incomingPrior = Math.max(5, Math.min(25, windowDays * 0.7));
+    const incomingPurityPosterior = Math.min(
+      1,
+      Math.max(
+        0,
+        (rank.newNigerianCount + incomingPrior * priorPurity) /
+          (rank.newMembers + incomingPrior),
+      ),
     );
-    const novelNigerianRate = Math.pow(
-      Math.max(0, (rank.novelNigerianCount ?? 0) / rank.observationDays) /
-        novelNigeriansPerDayRef,
-      0.65,
-    );
-    // Traffic credit is discounted by how much of the traffic is spam: a
-    // group only keeps the activity and invite points it can plausibly claim.
-    const credibility = 1 - rank.spamShare;
-    const activitySignal =
-      Math.min(
-        1,
-        Math.log1p(Math.max(0, rank.messagesPerDay)) /
-          Math.log1p(messagesPerDayRef),
-      ) *
-      nigerianRatio *
-      credibility;
-    const inviteSignal =
-      Math.min(
-        1,
-        Math.log1p(Math.max(0, novelInvitesPerDay(rank))) /
-          Math.log1p(invitesPerDayRef),
-      ) *
-      nigerianRatio *
-      credibility;
+    const shrunkNovelPerDay =
+      ((rank.novelNigerianCount ?? 0) + flowPseudoDays * flowPseudoRate) /
+      (rank.observationDays + flowPseudoDays);
 
-    const rawScore =
-      Math.pow(nigerianRatio, 1.25) * purityConfidence * 2.5 +
-      nigerianYield * 1.2 +
-      novelNigerianRate * 2.8 +
-      Math.pow(newNigerianRatio, 1.25) * newPurityConfidence * 1.2 +
-      activitySignal * 1.3 +
-      inviteSignal * 1.0;
+    const purityGate = smoothstep(0.35, 0.85, purityPosterior);
+    const audience = saturate(novelStock, reachHalfSaturation);
+    const strictAudience = saturate(strictNovelStock, reachHalfSaturation);
+    const inflow =
+      saturate(shrunkNovelPerDay, flowHalfSaturation) * incomingPurityPosterior;
+    const liveness = saturate(
+      rank.effectiveMessagesPerDay,
+      activityHalfSaturation,
+    );
+    const inviteReach = saturate(
+      credibleInvitesPerDay(rank),
+      inviteHalfSaturation,
+    );
+    const supportScore = inflow * 4.0 + liveness * 1.5 + inviteReach * 1.0;
+
+    const rawScore = purityGate * (audience * 3.5 + supportScore);
+    const strictRawScore = purityGate * (strictAudience * 3.5 + supportScore);
 
     rank.acceptanceScore = Number.isFinite(rawScore)
       ? Number(Math.min(10, Math.max(0, rawScore)).toFixed(1))
+      : 0;
+    rank.strictAcceptanceScore = Number.isFinite(strictRawScore)
+      ? Number(Math.min(10, Math.max(0, strictRawScore)).toFixed(1))
       : 0;
   }
 

@@ -14,6 +14,7 @@ import {
   getProvisionalThresholdDays,
   isProvisionalRank,
   sortRoomRanks,
+  type RoomRankScoreMode,
 } from "./room-manager";
 import { searchCheckbox } from "./prompt";
 
@@ -63,6 +64,11 @@ const createProgressReporter = (): ProgressReporter => {
   };
 };
 
+/** The picker shows one ladder, so compare falls back to the normal score. */
+function pickerScoreMode(scoreMode?: RoomRankScoreMode): "normal" | "strict" {
+  return scoreMode === "strict" ? "strict" : "normal";
+}
+
 /**
  * Orders the picker ladder from the lowest acceptance score upward, so the
  * groups most likely worth leaving sit at the top where the review session
@@ -70,8 +76,15 @@ const createProgressReporter = (): ProgressReporter => {
  */
 export function sortRanksForPhonePicker(
   ranks: RoomGroupRank[],
+  scoreMode?: RoomRankScoreMode,
 ): RoomGroupRank[] {
-  return sortRoomRanks(ranks, "acceptance-score", "asc");
+  return sortRoomRanks(
+    ranks,
+    pickerScoreMode(scoreMode) === "strict"
+      ? "strict-acceptance-score"
+      : "acceptance-score",
+    "asc",
+  );
 }
 
 /**
@@ -83,12 +96,18 @@ export function buildRankPickerChoices(options: {
   ranks: RoomGroupRank[];
   locatedGroupIds: Set<string>;
   days: number;
+  scoreMode?: RoomRankScoreMode;
 }): { name: string; value: number; disabled?: string }[] {
   return options.ranks.map((rank, index) => {
     const alreadyLocated = options.locatedGroupIds.has(
       String(rank.groupJidRowId),
     );
-    const label = formatRankChoiceLabel(rank, index, options.days);
+    const label = formatRankChoiceLabel(
+      rank,
+      index,
+      options.days,
+      pickerScoreMode(options.scoreMode),
+    );
     return {
       name: alreadyLocated ? `${label}${pc.dim(" · already located")}` : label,
       value: index,
@@ -127,10 +146,12 @@ export async function runRankPhoneLocator(options: {
   findGroups?: typeof findGroupsOnPhone;
   pickNextIndices?: (maxSelections: number) => Promise<number[] | null>;
   relocate?: boolean;
+  scoreMode?: RoomRankScoreMode;
 }): Promise<void> {
   const findGroups = options.findGroups ?? findGroupsOnPhone;
   const { room, days, driver } = options;
-  const pickerRanks = sortRanksForPhonePicker(options.ranks);
+  const scoreMode = pickerScoreMode(options.scoreMode);
+  const pickerRanks = sortRanksForPhonePicker(options.ranks, scoreMode);
   const provisionalThresholdDays = getProvisionalThresholdDays(days);
   const provisionalCount = pickerRanks.filter((rank) =>
     isProvisionalRank(rank, days),
@@ -141,7 +162,7 @@ export async function runRankPhoneLocator(options: {
 
   console.log(
     pc.cyan(
-      `\n📱 Phone locating is on for room '${room.id}'. Check up to ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} groups below with Space, then press Enter and wape will sweep your chat list once, highlighting each checked group the moment it appears on screen. The ladder runs from the lowest acceptance score upward, so the groups most likely worth leaving are at the top. Each pass can highlight at most ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} distinct groups. After the sweep and its report the command exits without asking again, so check everything you want before pressing Enter, unless you passed --relocate, which brings you back here for more groups after each sweep with already located groups disabled. Press Enter with nothing checked, or Ctrl+C in the picker, to exit without seeking.\n`,
+      `\n📱 Phone locating is on for room '${room.id}'. Check up to ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} groups below with Space, then press Enter and wape will sweep your chat list once, highlighting each checked group the moment it appears on screen. The ladder runs from the lowest ${scoreMode === "strict" ? "strict " : ""}acceptance score upward, so the groups most likely worth leaving are at the top. Each pass can highlight at most ${MAX_HIGHLIGHTED_GROUPS_PER_PASS} distinct groups. After the sweep and its report the command exits without asking again, so check everything you want before pressing Enter, unless you passed --relocate, which brings you back here for more groups after each sweep with already located groups disabled. Press Enter with nothing checked, or Ctrl+C in the picker, to exit without seeking.\n`,
     ),
   );
   if (provisionalCount > 0) {
@@ -171,6 +192,7 @@ export async function runRankPhoneLocator(options: {
           ranks: pickerRanks,
           locatedGroupIds,
           days,
+          scoreMode,
         }),
       });
       return selected.length > 0 ? selected : null;
@@ -194,7 +216,7 @@ export async function runRankPhoneLocator(options: {
     if (batchRanks.length === 0) break;
 
     const positionFor = (rank: RoomGroupRank): string =>
-      formatRankPosition(rank, pickerRanks.indexOf(rank), days);
+      formatRankPosition(rank, pickerRanks.indexOf(rank), days, scoreMode);
 
     console.log(
       pc.cyan(

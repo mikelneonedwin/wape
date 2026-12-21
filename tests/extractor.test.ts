@@ -1351,10 +1351,15 @@ describe("Group and Community Extractor", () => {
     // The invite posted 60 days ago is outside the 30 day window.
     expect(ranks[0]?.uniqueInviteLinks).toBe(1);
     expect(ranks[0]?.messagesPerDay).toBe(0.07);
-    expect(ranks[0]?.acceptanceScore).toBe(0.6);
+    // Tiny groups earn a small, non-zero score instead of being scaled
+    // against the best group in the room.
+    expect(ranks[0]?.acceptanceScore).toBeGreaterThan(0);
+    expect(ranks[0]?.acceptanceScore).toBeLessThan(1);
+    expect(ranks[0]!.acceptanceScore).toBeGreaterThanOrEqual(
+      ranks[1]!.acceptanceScore,
+    );
     expect(ranks[1]?.uniqueInviteLinks).toBe(1);
     expect(ranks[1]?.messagesPerDay).toBe(0.03);
-    expect(ranks[1]?.acceptanceScore).toBe(0.5);
   });
 
   it("counts only conversation and discounts spam-heavy traffic", async () => {
@@ -1850,16 +1855,269 @@ describe("Group and Community Extractor", () => {
     expect(ranks.map((r) => r.subject)).toEqual([
       "Elite Active",
       "Stagnant Pool",
-      "Huge Non-NG Spam",
       "Tiny 2-Member",
+      "Huge Non-NG Spam",
       "Zero Members",
     ]);
-    expect(ranks[0]!.acceptanceScore).toBeGreaterThanOrEqual(7.0);
-    expect(ranks[1]!.acceptanceScore).toBeGreaterThanOrEqual(4.0);
-    expect(ranks[1]!.acceptanceScore).toBeLessThan(7.0);
-    expect(ranks[2]!.acceptanceScore).toBeLessThan(3.0);
-    expect(ranks[3]!.acceptanceScore).toBeLessThan(1.0);
+    // A pure but tiny group beats a large group that is overwhelmingly
+    // non-Nigerian, because purity gates the whole score.
+    expect(ranks[0]!.acceptanceScore).toBeGreaterThanOrEqual(4.5);
+    expect(ranks[1]!.acceptanceScore).toBeGreaterThan(1.0);
+    expect(ranks[1]!.acceptanceScore).toBeLessThan(4.5);
+    expect(ranks[2]!.acceptanceScore).toBeLessThan(1.0);
+    expect(ranks[3]!.acceptanceScore).toBe(0);
     expect(ranks[4]!.acceptanceScore).toBe(0);
+  });
+
+  it("treats hidden phones as unknown members instead of non-Nigerian ones", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+
+    const jidValues: string[] = [];
+    const participantValues: string[] = [];
+    // Hidden Phones: 200 members whose phone is not identifiable.
+    for (let i = 1; i <= 200; i++) {
+      jidValues.push(`(${i}, '200000${String(i).padStart(6, "0")}', 'lid')`);
+      participantValues.push(`(101, ${i})`);
+    }
+    // Observed Mixed: 10 Nigerian and 190 non-Nigerian identifiable members.
+    for (let i = 201; i <= 390; i++) {
+      jidValues.push(
+        `(${i}, '14155${String(i).padStart(6, "0")}', 's.whatsapp.net')`,
+      );
+      participantValues.push(`(102, ${i})`);
+    }
+    for (let i = 391; i <= 400; i++) {
+      jidValues.push(
+        `(${i}, '23480${String(i).padStart(8, "0")}', 's.whatsapp.net')`,
+      );
+      participantValues.push(`(102, ${i})`);
+    }
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server) VALUES ${jidValues.join(",")};`,
+    );
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id) VALUES ${participantValues.join(",")};`,
+    );
+    sqlite.run(`
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (201, 101, 'Hidden Phones', 0),
+        (202, 102, 'Observed Mixed', 0);
+    `);
+    const nowSeconds = 1_800_000_000;
+    const recentSeconds = nowSeconds - 5 * 24 * 60 * 60;
+    const messageValues: string[] = [];
+    for (let i = 1; i <= 20; i++) {
+      messageValues.push(`(201, 'hello ${i}', ${recentSeconds * 1000})`);
+      messageValues.push(`(202, 'hello ${i}', ${recentSeconds * 1000})`);
+    }
+    sqlite.run(
+      `INSERT INTO message (chat_row_id, text_data, timestamp) VALUES ${messageValues.join(",")};`,
+    );
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 101, subject: "Hidden Phones" },
+        { jidRowId: 102, subject: "Observed Mixed" },
+      ],
+      30,
+      nowSeconds * 1000,
+    );
+
+    const hidden = ranks.find((rank) => rank.subject === "Hidden Phones")!;
+    const mixed = ranks.find((rank) => rank.subject === "Observed Mixed")!;
+    // Unidentifiable members are uncertain, not observed non-Nigerian: the
+    // hidden group keeps a non-zero score while a clearly mixed one earns 0.
+    expect(hidden.acceptanceScore).toBeGreaterThan(0);
+    expect(hidden.acceptanceScore).toBeGreaterThan(mixed.acceptanceScore);
+    expect(mixed.acceptanceScore).toBe(0);
+  });
+
+  it("discounts members who are already saved contacts from audience reach", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+
+    const nowSeconds = 1_800_000_000;
+    const recentSeconds = nowSeconds - 5 * 24 * 60 * 60;
+    const jidValues: string[] = [];
+    const participantValues: string[] = [];
+    const nigerianPhonesByGroup = new Map<number, string[]>();
+    let jidRowId = 1;
+    // Both groups have 90 Nigerian and 10 other members, but they share no
+    // members, so saving one group's contacts cannot discount the other.
+    for (const groupJidRowId of [101, 102]) {
+      const nigerianPhones: string[] = [];
+      for (let i = 0; i < 90; i++) {
+        const phone = `23480${String(jidRowId).padStart(8, "0")}`;
+        jidValues.push(`(${jidRowId}, '${phone}', 's.whatsapp.net')`);
+        participantValues.push(
+          `(${groupJidRowId}, ${jidRowId}, ${recentSeconds})`,
+        );
+        nigerianPhones.push(phone);
+        jidRowId++;
+      }
+      for (let i = 0; i < 10; i++) {
+        jidValues.push(
+          `(${jidRowId}, '14155${String(jidRowId).padStart(6, "0")}', 's.whatsapp.net')`,
+        );
+        participantValues.push(
+          `(${groupJidRowId}, ${jidRowId}, ${recentSeconds})`,
+        );
+        jidRowId++;
+      }
+      nigerianPhonesByGroup.set(groupJidRowId, nigerianPhones);
+    }
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server) VALUES ${jidValues.join(",")};`,
+    );
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id, add_timestamp) VALUES ${participantValues.join(",")};`,
+    );
+    sqlite.run(`
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (201, 101, 'Saved Group', 0),
+        (202, 102, 'Fresh Group', 0);
+    `);
+    const messageValues: string[] = [];
+    for (let i = 1; i <= 20; i++) {
+      messageValues.push(`(201, 'hello ${i}', ${recentSeconds * 1000})`);
+      messageValues.push(`(202, 'hello ${i}', ${recentSeconds * 1000})`);
+    }
+    sqlite.run(
+      `INSERT INTO message (chat_row_id, text_data, timestamp) VALUES ${messageValues.join(",")};`,
+    );
+
+    const db = drizzle({ client: sqlite, schema });
+    const groups = [
+      { jidRowId: 101, subject: "Saved Group" },
+      { jidRowId: 102, subject: "Fresh Group" },
+    ];
+    // Without the saved corpus the two groups are identical.
+    const unsaved = await rankRoomGroups(db, groups, 30, nowSeconds * 1000);
+    expect(unsaved[0]!.acceptanceScore).toBe(unsaved[1]!.acceptanceScore);
+
+    // Every Nigerian member of Saved Group is already a saved contact.
+    const savedPhones = new Set(
+      nigerianPhonesByGroup.get(101)!.map((phone) => `+234${phone.slice(3)}`),
+    );
+    const ranks = await rankRoomGroups(db, groups, 30, nowSeconds * 1000, {
+      savedPhones,
+    });
+    const saved = ranks.find((rank) => rank.subject === "Saved Group")!;
+    const fresh = ranks.find((rank) => rank.subject === "Fresh Group")!;
+    // The default score ignores the saved corpus, so both groups still match.
+    expect(saved.acceptanceScore).toBe(fresh.acceptanceScore);
+    // The strict score removes saved members from audience reach.
+    expect(saved.strictAcceptanceScore!).toBeLessThan(
+      fresh.strictAcceptanceScore!,
+    );
+    // The displayed percentage stays raw and honest.
+    expect(saved.nigerianPercentage).toBe(fresh.nigerianPercentage);
+  });
+
+  it("keeps a group's score stable when other groups enter the room", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY, chat_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+    const jidValues: string[] = [];
+    for (let i = 1; i <= 60; i++) {
+      // Members 26 to 30 are non-Nigerian, so the judged group is 25 of 30.
+      jidValues.push(
+        i >= 26 && i <= 30
+          ? `(${i}, '14155${String(i).padStart(6, "0")}', 's.whatsapp.net')`
+          : `(${i}, '23480${String(i).padStart(8, "0")}', 's.whatsapp.net')`,
+      );
+    }
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server) VALUES ${jidValues.join(",")};`,
+    );
+    const participantValues: string[] = [];
+    // 101 is the group being judged: 30 members, 25 Nigerian.
+    for (let i = 1; i <= 25; i++) {
+      participantValues.push(`(101, ${i})`);
+    }
+    for (let i = 26; i <= 30; i++) {
+      participantValues.push(`(101, ${i})`);
+    }
+    // 102 is a much stronger group that only exists in the second call.
+    for (let i = 1; i <= 60; i++) {
+      participantValues.push(`(102, ${i})`);
+    }
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id) VALUES ${participantValues.join(",")};`,
+    );
+    sqlite.run(`
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (201, 101, 'Judged Group', 0),
+        (202, 102, 'Stronger Group', 0);
+    `);
+    const nowSeconds = 1_800_000_000;
+    const recentSeconds = nowSeconds - 5 * 24 * 60 * 60;
+    const messageValues: string[] = [];
+    for (let i = 1; i <= 30; i++) {
+      messageValues.push(`(201, 'hello ${i}', ${recentSeconds * 1000})`);
+      messageValues.push(`(202, 'hello ${i}', ${recentSeconds * 1000})`);
+    }
+    sqlite.run(
+      `INSERT INTO message (chat_row_id, text_data, timestamp) VALUES ${messageValues.join(",")};`,
+    );
+
+    const db = drizzle({ client: sqlite, schema });
+    const judgedAlone = await rankRoomGroups(
+      db,
+      [{ jidRowId: 101, subject: "Judged Group" }],
+      30,
+      nowSeconds * 1000,
+    );
+    const judgedTogether = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 101, subject: "Judged Group" },
+        { jidRowId: 102, subject: "Stronger Group" },
+      ],
+      30,
+      nowSeconds * 1000,
+    );
+
+    // Absolute scales: the stronger group must not change the judged score.
+    expect(
+      judgedTogether.find((rank) => rank.subject === "Judged Group")!
+        .acceptanceScore,
+    ).toBe(judgedAlone[0]!.acceptanceScore);
   });
 
   it("normalizes window rates by how long the owner has been in each group", async () => {
@@ -1998,8 +2256,8 @@ describe("Group and Community Extractor", () => {
 
     expect(ranks.map((rank) => rank.subject)).toEqual([
       "New Group",
-      "Lid Owner Group",
       "Unknown Tenure Group",
+      "Lid Owner Group",
       "Old Group",
       "Future Timestamp Group",
       "Zero Timestamp Group",
@@ -2014,7 +2272,7 @@ describe("Group and Community Extractor", () => {
     expect(newGroup.joinRatePerDay).toBe(0.86);
     expect(newGroup.messagesPerDay).toBe(4.29);
     expect(newGroup.uniqueInviteLinks).toBe(1);
-    expect(newGroup.acceptanceScore).toBeGreaterThan(4);
+    expect(newGroup.acceptanceScore).toBeGreaterThan(1);
     expect(newGroup.acceptanceScore).toBeGreaterThan(
       ranks.find((rank) => rank.subject === "Old Group")!.acceptanceScore,
     );
@@ -3641,6 +3899,171 @@ describe("Chat Exporter & Search Service", () => {
       output = logs.join("\n");
       expect(output).not.toContain("Provisional");
       expect(output).not.toContain("5.0*");
+    } finally {
+      console.log = originalLog;
+      console.table = originalTable;
+      Object.defineProperty(process.stdout, "columns", {
+        configurable: true,
+        value: originalColumns,
+      });
+    }
+  });
+
+  it("marks low phone coverage in the rank table without changing the score", async () => {
+    const { formatRankChoiceLabel, hasLowPhoneCoverage, printRoomRank } =
+      await import("../src/cli/room-manager");
+    const logs: string[] = [];
+    const originalLog = console.log;
+    const originalTable = console.table;
+    const originalColumns = process.stdout.columns;
+    Object.defineProperty(process.stdout, "columns", {
+      configurable: true,
+      value: 220,
+    });
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    console.table = (data: unknown) => {
+      logs.push(JSON.stringify(data));
+    };
+
+    const makeRank = (subject: string, identifiableMembers?: number) => ({
+      groupJidRowId: 1,
+      subject,
+      totalMembers: 100,
+      identifiableMembers,
+      nigerianCount: identifiableMembers === 0 ? 0 : 90,
+      nigerianPercentage: identifiableMembers === 0 ? 0 : 90,
+      newMembers: 10,
+      joinRatePerDay: 1,
+      newNigerianCount: 9,
+      newNigerianPercentage: 90,
+      uniqueInviteLinks: 0,
+      messagesPerDay: 5,
+      effectiveMessagesPerDay: 5,
+      spamShare: 0,
+      acceptanceScore: 8.4,
+    });
+
+    try {
+      expect(hasLowPhoneCoverage(makeRank("Hidden", 0))).toBe(true);
+      expect(hasLowPhoneCoverage(makeRank("Thin", 10))).toBe(true);
+      expect(hasLowPhoneCoverage(makeRank("Settled", 90))).toBe(false);
+      // Missing coverage data is not evidence of low coverage.
+      expect(hasLowPhoneCoverage(makeRank("Unknown", undefined))).toBe(false);
+
+      expect(formatRankChoiceLabel(makeRank("Hidden", 0), 0, 30)).toContain(
+        "low phone coverage",
+      );
+      expect(
+        formatRankChoiceLabel(makeRank("Settled", 90), 0, 30),
+      ).not.toContain("low phone coverage");
+
+      printRoomRank(
+        { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
+        [makeRank("Hidden", 0), makeRank("Settled", 90)],
+        30,
+      );
+
+      const output = logs.join("\n");
+      expect(output).toContain("8.4?");
+      expect(output).toContain("n/a");
+      expect(output).toContain("Low phone coverage");
+    } finally {
+      console.log = originalLog;
+      console.table = originalTable;
+      Object.defineProperty(process.stdout, "columns", {
+        configurable: true,
+        value: originalColumns,
+      });
+    }
+  });
+
+  it("shows normal and strict scores side by side in compare mode", async () => {
+    const { getRankScore, printRoomRank, sortRoomRanks } =
+      await import("../src/cli/room-manager");
+    const logs: string[] = [];
+    const originalLog = console.log;
+    const originalTable = console.table;
+    const originalColumns = process.stdout.columns;
+    Object.defineProperty(process.stdout, "columns", {
+      configurable: true,
+      value: 220,
+    });
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    console.table = (data: unknown) => {
+      logs.push(JSON.stringify(data));
+    };
+
+    const makeRank = (
+      subject: string,
+      acceptanceScore: number,
+      strictAcceptanceScore: number,
+    ) => ({
+      groupJidRowId: 1,
+      subject,
+      totalMembers: 100,
+      identifiableMembers: 90,
+      nigerianCount: 90,
+      nigerianPercentage: 90,
+      newMembers: 10,
+      joinRatePerDay: 1,
+      newNigerianCount: 9,
+      newNigerianPercentage: 90,
+      uniqueInviteLinks: 0,
+      messagesPerDay: 5,
+      effectiveMessagesPerDay: 5,
+      spamShare: 0,
+      acceptanceScore,
+      strictAcceptanceScore,
+    });
+    const stripAnsi = (value: string) =>
+      value.replace(
+        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
+        "",
+      );
+
+    try {
+      const olderContacts = makeRank("OlderContacts", 8, 2);
+      const fresher = makeRank("Fresher", 5, 4);
+      expect(getRankScore(olderContacts, "normal")).toBe(8);
+      expect(getRankScore(olderContacts, "strict")).toBe(2);
+      // Sorting by the strict field reorders groups the normal score hides.
+      expect(
+        sortRoomRanks(
+          [olderContacts, fresher],
+          "strict-acceptance-score",
+          "desc",
+        ).map((rank) => rank.subject),
+      ).toEqual(["Fresher", "OlderContacts"]);
+
+      printRoomRank(
+        { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
+        [olderContacts, fresher],
+        30,
+        { scoreMode: "compare" },
+      );
+      const compared = stripAnsi(logs.join("\n"));
+      expect(compared).toContain("COMPARE");
+      expect(compared).toContain('"Score":"8.0"');
+      expect(compared).toContain('"Strict":"2.0"');
+      expect(compared).toContain('"Score":"5.0"');
+      expect(compared).toContain('"Strict":"4.0"');
+      expect(compared).toContain("Strict removes members already saved");
+
+      logs.length = 0;
+      printRoomRank(
+        { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
+        [olderContacts],
+        30,
+        { scoreMode: "strict" },
+      );
+      const strictOnly = stripAnsi(logs.join("\n"));
+      expect(strictOnly).toContain("STRICT");
+      expect(strictOnly).toContain('"Strict":"2.0"');
+      expect(strictOnly).not.toContain('"Score":');
     } finally {
       console.log = originalLog;
       console.table = originalTable;
