@@ -167,7 +167,7 @@ cat leads.txt | xargs wape source -i
 
 ### 6. Sync Devices (`wape sync`)
 
-Sync `wape.db` and `config.json` between two devices on the same local network. Run the same command with the same sync ID on both machines. `wape` discovers peers with a UDP broadcast, exchanges a normalized snapshot over HTTP, and merges contacts, list memberships, provenance, rooms, links, ignored groups, room rank ignores, comparisons, monitored contacts and their sightings, and config settings by their stable natural keys rather than local database row IDs.
+Sync `wape.db` and `config.json` between two devices on the same local network. Run the same command with the same sync ID on both machines. `wape` discovers peers with mDNS/DNS-SD, exchanges an encrypted normalized snapshot over HTTP, and merges contacts, list memberships, provenance, rooms, links, ignored groups, room rank ignores, comparisons, monitored contacts and their sightings, and config settings by their stable natural keys rather than local database row IDs.
 
 ```bash
 # On the first device
@@ -180,7 +180,7 @@ wape sync laptop-and-desktop
 wape sync laptop-and-desktop --timeout 120
 ```
 
-Sync IDs are case-insensitive. Discovery broadcasts a hash of the ID and the HTTP exchange is authenticated with the ID, so the plain ID is not sent, but you should still use a random unguessable ID. The merge is additive for database records: contacts, memberships, provenance, rooms, links, ignored groups, room rank ignores, and comparisons are unioned, so records deleted or renamed on one device are not removed on the other. Conflicting config values prefer the config with the newest `updatedAt`. Both devices print a per-category count of the records they received.
+Sync IDs are case-insensitive. Discovery advertises a hash of the ID and the HTTP exchange encrypts and authenticates the snapshot with a key derived from the ID, so the plain ID and snapshot contents are not sent in the clear, but you should still use a random unguessable ID. The merge is additive for database records: contacts, memberships, provenance, rooms, links, ignored groups, room rank ignores, and comparisons are unioned, so records deleted or renamed on one device are not removed on the other. Conflicting config values prefer the config with the newest `updatedAt`. Both devices print a per-category count of the records they received.
 
 ---
 
