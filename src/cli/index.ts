@@ -5321,7 +5321,7 @@ const sourceCmd = program
   );
 
 /**
- * Monitored Contacts (Pins)
+ * Monitored Contacts
  */
 function handleMonitorAdd(numbers: string[]): void {
   const result = addMonitoredContacts(numbers);
@@ -5400,7 +5400,6 @@ function handleMonitorList(): void {
 
 const monitorCmd = program
   .command("monitor")
-  .alias("pin")
   .description(
     "Watch contacts and get alerted when a scan finds them in a new group",
   );
@@ -5412,13 +5411,11 @@ monitorCmd
 
 monitorCmd
   .command("remove <numbers...>")
-  .alias("rm")
   .description("Stop monitoring one or more contacts")
   .action((numbers: string[]) => handleMonitorRemove(numbers));
 
 monitorCmd
   .command("list", { isDefault: true })
-  .alias("ls")
   .description("Show monitored contacts and the groups known for each")
   .action(() => handleMonitorList());
 
