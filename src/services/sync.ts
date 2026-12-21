@@ -71,6 +71,19 @@ export interface SyncContactGroupSourceRecord {
   jid: string;
 }
 
+export interface SyncMonitoredContactRecord {
+  phone: string;
+  createdAt: number;
+}
+
+export interface SyncMonitorSightingRecord {
+  phone: string;
+  groupJid: string;
+  groupSubject: string;
+  firstSeenAt: number;
+  lastSeenAt: number;
+}
+
 export interface SyncRoomRecord {
   id: string;
   targetList: string | null;
@@ -121,6 +134,9 @@ export interface SyncDatabaseSnapshot {
   sources: SyncSourceRecord[];
   groups: SyncGroupRecord[];
   contactGroupSources: SyncContactGroupSourceRecord[];
+  // Optional so snapshots from older peers without monitors still merge.
+  monitoredContacts?: SyncMonitoredContactRecord[];
+  monitorSightings?: SyncMonitorSightingRecord[];
   rooms: SyncRoomRecord[];
   roomGroups: SyncRoomGroupRecord[];
   savedLinks: SyncSavedLinkRecord[];
@@ -156,6 +172,8 @@ export interface SyncReceivedCounts {
   sources: number;
   groups: number;
   contactGroupSources: number;
+  monitoredContacts: number;
+  monitorSightings: number;
   rooms: number;
   roomGroups: number;
   savedLinks: number;
@@ -410,6 +428,26 @@ export function createSyncSnapshot(): SyncSnapshot {
     jid: string;
   }[];
 
+  const monitoredContacts = db
+    .query(
+      `SELECT phone, created_at FROM monitored_contacts ORDER BY phone ASC`,
+    )
+    .all() as { phone: string; created_at: number }[];
+
+  const monitorSightings = db
+    .query(
+      `SELECT phone, group_jid, group_subject, first_seen_at, last_seen_at
+       FROM monitor_group_sightings
+       ORDER BY phone ASC, group_jid ASC`,
+    )
+    .all() as {
+    phone: string;
+    group_jid: string;
+    group_subject: string;
+    first_seen_at: number;
+    last_seen_at: number;
+  }[];
+
   const rooms = db
     .query(
       `SELECT id, target_list, created_at, updated_at FROM rooms ORDER BY id ASC`,
@@ -519,6 +557,17 @@ export function createSyncSnapshot(): SyncSnapshot {
         sourceLabel: row.source_label,
         jid: row.jid,
       })),
+      monitoredContacts: monitoredContacts.map((row) => ({
+        phone: row.phone,
+        createdAt: row.created_at,
+      })),
+      monitorSightings: monitorSightings.map((row) => ({
+        phone: row.phone,
+        groupJid: row.group_jid,
+        groupSubject: row.group_subject,
+        firstSeenAt: row.first_seen_at,
+        lastSeenAt: row.last_seen_at,
+      })),
       rooms: rooms.map((row) => ({
         id: row.id,
         targetList: row.target_list,
@@ -575,6 +624,8 @@ function emptyReceivedCounts(): SyncReceivedCounts {
     sources: 0,
     groups: 0,
     contactGroupSources: 0,
+    monitoredContacts: 0,
+    monitorSightings: 0,
     rooms: 0,
     roomGroups: 0,
     savedLinks: 0,
@@ -1055,6 +1106,81 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
       if (!group) continue;
       const result = insertContactGroupSource.run(contact.id, group.id);
       if (result.changes > 0) received.contactGroupSources++;
+    }
+
+    const insertMonitoredContact = db.prepare(
+      `INSERT OR IGNORE INTO monitored_contacts (phone, created_at) VALUES (?, ?)`,
+    );
+    for (const item of incomingDb.monitoredContacts ?? []) {
+      const phone = String(item.phone ?? "").trim();
+      if (!phone) continue;
+      const createdAt = Number(item.createdAt) || now;
+      const result = insertMonitoredContact.run(phone, createdAt);
+      if (result.changes > 0) received.monitoredContacts++;
+    }
+
+    const selectMonitorSighting = db.prepare(
+      `SELECT group_subject, first_seen_at, last_seen_at
+       FROM monitor_group_sightings
+       WHERE phone = ? AND group_jid = ?`,
+    );
+    const insertMonitorSighting = db.prepare(
+      `INSERT INTO monitor_group_sightings
+         (phone, group_jid, group_subject, first_seen_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?)`,
+    );
+    const updateMonitorSighting = db.prepare(
+      `UPDATE monitor_group_sightings
+       SET group_subject = ?, first_seen_at = ?, last_seen_at = ?
+       WHERE phone = ? AND group_jid = ?`,
+    );
+    for (const item of incomingDb.monitorSightings ?? []) {
+      const phone = String(item.phone ?? "").trim();
+      const groupJid = String(item.groupJid ?? "")
+        .trim()
+        .toLowerCase();
+      if (!phone || !groupJid) continue;
+      const groupSubject = String(item.groupSubject ?? "").trim() || groupJid;
+      const firstSeenAt = Number(item.firstSeenAt) || now;
+      const lastSeenAt = Number(item.lastSeenAt) || firstSeenAt;
+      const existing = selectMonitorSighting.get(phone, groupJid) as {
+        group_subject: string;
+        first_seen_at: number;
+        last_seen_at: number;
+      } | null;
+
+      if (!existing) {
+        insertMonitorSighting.run(
+          phone,
+          groupJid,
+          groupSubject,
+          firstSeenAt,
+          lastSeenAt,
+        );
+        received.monitorSightings++;
+        continue;
+      }
+
+      const nextFirstSeenAt = Math.min(existing.first_seen_at, firstSeenAt);
+      const nextLastSeenAt = Math.max(existing.last_seen_at, lastSeenAt);
+      const nextGroupSubject =
+        lastSeenAt >= existing.last_seen_at
+          ? groupSubject
+          : existing.group_subject;
+      if (
+        nextFirstSeenAt !== existing.first_seen_at ||
+        nextLastSeenAt !== existing.last_seen_at ||
+        nextGroupSubject !== existing.group_subject
+      ) {
+        updateMonitorSighting.run(
+          nextGroupSubject,
+          nextFirstSeenAt,
+          nextLastSeenAt,
+          phone,
+          groupJid,
+        );
+        received.monitorSightings++;
+      }
     }
 
     const roomRows = db
