@@ -941,6 +941,11 @@ export function getRankScore(
     : rank.acceptanceScore;
 }
 
+/** A group the backup says the owner has left or been removed from. */
+export function isExitedRank(rank: RoomGroupRank): boolean {
+  return rank.isExited === true;
+}
+
 export type AcceptanceScoreTier = "red" | "yellow" | "white" | "green";
 
 export function getAcceptanceScoreTier(score: number): AcceptanceScoreTier {
@@ -976,9 +981,11 @@ export type ScoreDisplayColor = AcceptanceScoreTier | "dim";
  */
 export function getScoreDisplayColor(
   score: number,
-  provisional = false,
+  options: { provisional?: boolean; exited?: boolean } = {},
 ): ScoreDisplayColor {
-  return provisional ? "dim" : getAcceptanceScoreTier(score);
+  // A group you are no longer in is never a keeper, whatever it scored.
+  if (options.exited) return "red";
+  return options.provisional ? "dim" : getAcceptanceScoreTier(score);
 }
 
 function colorizeScoreText(text: string, color: ScoreDisplayColor): string {
@@ -998,12 +1005,21 @@ function colorizeScoreText(text: string, color: ScoreDisplayColor): string {
 
 function formatAcceptanceScore(
   score: number,
-  options: { provisional?: boolean; lowCoverage?: boolean } = {},
+  options: {
+    provisional?: boolean;
+    lowCoverage?: boolean;
+    exited?: boolean;
+  } = {},
 ): string {
+  // There is no score to judge: the group is already gone. The word takes the
+  // red tier colour so the row reads as leave-tier at a glance.
+  if (options.exited) {
+    return colorizeScoreText("exit", "red");
+  }
   const marks = `${options.provisional ? "*" : ""}${options.lowCoverage ? "?" : ""}`;
   return colorizeScoreText(
     `${score.toFixed(1)}${marks}`,
-    getScoreDisplayColor(score, options.provisional ?? false),
+    getScoreDisplayColor(score, { provisional: options.provisional ?? false }),
   );
 }
 
@@ -1049,6 +1065,10 @@ export function filterRoomRanks(
   },
 ): RoomGroupRank[] {
   return ranks.filter((rank) => {
+    // An exit is always worth surfacing, whatever the default filters say:
+    // it is a fact about membership, not an unsettled score or a community
+    // detail. It is shown in the red tier instead of a score.
+    if (isExitedRank(rank)) return true;
     if (!options.includeCommunities && rank.communityName != null) return false;
     if (!options.includeProvisional && isProvisionalRank(rank, options.days))
       return false;
@@ -1103,6 +1123,9 @@ export function getProvisionalThresholdDays(days: number): number {
 }
 
 export function isProvisionalRank(rank: RoomGroupRank, days: number): boolean {
+  // An exited group is a fact, not an estimate: there is nothing left to
+  // observe, so it is never hidden or dimmed as provisional.
+  if (isExitedRank(rank)) return false;
   return (
     rank.tenureDays !== null &&
     rank.tenureDays !== undefined &&
@@ -1141,6 +1164,12 @@ export function sortRoomRanks(
   sortOrder: "asc" | "desc" = "desc",
 ): RoomGroupRank[] {
   return [...ranks].sort((a, b) => {
+    // Groups the owner is no longer in are not candidates, so they stay at
+    // the bottom of every sort, whatever field or order is chosen, instead
+    // of ranking on stats that no longer matter.
+    const exitedA = isExitedRank(a);
+    const exitedB = isExitedRank(b);
+    if (exitedA !== exitedB) return exitedA ? 1 : -1;
     const difference =
       roomRankSortValues[sortBy](a) - roomRankSortValues[sortBy](b);
     if (difference !== 0) return sortOrder === "asc" ? difference : -difference;
@@ -1161,10 +1190,10 @@ export function formatRankPosition(
 ): string {
   return colorizeScoreText(
     `#${index + 1}`,
-    getScoreDisplayColor(
-      getRankScore(rank, scoreMode),
-      isProvisionalRank(rank, days),
-    ),
+    getScoreDisplayColor(getRankScore(rank, scoreMode), {
+      provisional: isProvisionalRank(rank, days),
+      exited: isExitedRank(rank),
+    }),
   );
 }
 
@@ -1175,16 +1204,19 @@ export function formatRankChoiceLabel(
   scoreMode: Exclude<RoomRankScoreMode, "compare"> = "normal",
 ): string {
   const scoreValue = getRankScore(rank, scoreMode);
+  const exited = isExitedRank(rank);
   const provisional = isProvisionalRank(rank, days);
   const lowCoverage = hasLowPhoneCoverage(rank);
   const position = formatRankPosition(rank, index, days, scoreMode);
   const score = formatAcceptanceScore(scoreValue, {
     provisional,
     lowCoverage,
+    exited,
   });
   const tier = getAcceptanceScoreTier(scoreValue);
-  const tierWord =
-    tier === "green"
+  const tierWord = exited
+    ? "exited"
+    : tier === "green"
       ? "keeper"
       : tier === "white"
         ? "productive"
@@ -1260,6 +1292,7 @@ export function printRoomRank(
     const scoreOptions = {
       provisional: isProvisional(rank),
       lowCoverage: hasLowPhoneCoverage(rank),
+      exited: isExitedRank(rank),
     };
     const normalScore = formatAcceptanceScore(
       rank.acceptanceScore,
@@ -1349,6 +1382,13 @@ export function printRoomRank(
     console.log(
       pc.dim(
         `? Low phone coverage (<${Math.round(MIN_TRUSTWORTHY_PHONE_COVERAGE * 100)}% of members identifiable): the Nigerian percentage and score are uncertain.`,
+      ),
+    );
+  }
+  if (sortedRanks.some(isExitedRank)) {
+    console.log(
+      pc.dim(
+        "exit marks groups you are no longer in (left or removed): they are shown in the red tier and listed last whatever the sort.",
       ),
     );
   }
