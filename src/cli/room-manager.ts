@@ -913,6 +913,7 @@ export function printRoomGroups(room: Room, groups?: GroupSummary[]): void {
 
 export const ROOM_RANK_SORT_FIELDS = [
   "acceptance-score",
+  "strict-acceptance-score",
   "members",
   "nigerian-count",
   "nigerian-percent",
@@ -927,6 +928,18 @@ export const ROOM_RANK_SORT_FIELDS = [
 ] as const;
 
 export type RoomRankSortField = (typeof ROOM_RANK_SORT_FIELDS)[number];
+
+export type RoomRankScoreMode = "normal" | "strict" | "compare";
+
+/** The score one rank row shows in a mode; compare displays both. */
+export function getRankScore(
+  rank: RoomGroupRank,
+  mode: Exclude<RoomRankScoreMode, "compare">,
+): number {
+  return mode === "strict"
+    ? (rank.strictAcceptanceScore ?? rank.acceptanceScore)
+    : rank.acceptanceScore;
+}
 
 export type AcceptanceScoreTier = "red" | "yellow" | "white" | "green";
 
@@ -1102,6 +1115,8 @@ const roomRankSortValues: Record<
   (rank: RoomGroupRank) => number
 > = {
   "acceptance-score": (rank) => rank.acceptanceScore,
+  "strict-acceptance-score": (rank) =>
+    rank.strictAcceptanceScore ?? rank.acceptanceScore,
   members: (rank) => rank.totalMembers,
   "nigerian-count": (rank) => rank.nigerianCount,
   "nigerian-percent": (rank) => rank.nigerianPercentage,
@@ -1142,10 +1157,14 @@ export function formatRankPosition(
   rank: RoomGroupRank,
   index: number,
   days: number,
+  scoreMode: Exclude<RoomRankScoreMode, "compare"> = "normal",
 ): string {
   return colorizeScoreText(
     `#${index + 1}`,
-    getScoreDisplayColor(rank.acceptanceScore, isProvisionalRank(rank, days)),
+    getScoreDisplayColor(
+      getRankScore(rank, scoreMode),
+      isProvisionalRank(rank, days),
+    ),
   );
 }
 
@@ -1153,15 +1172,17 @@ export function formatRankChoiceLabel(
   rank: RoomGroupRank,
   index: number,
   days: number,
+  scoreMode: Exclude<RoomRankScoreMode, "compare"> = "normal",
 ): string {
+  const scoreValue = getRankScore(rank, scoreMode);
   const provisional = isProvisionalRank(rank, days);
   const lowCoverage = hasLowPhoneCoverage(rank);
-  const position = formatRankPosition(rank, index, days);
-  const score = formatAcceptanceScore(rank.acceptanceScore, {
+  const position = formatRankPosition(rank, index, days, scoreMode);
+  const score = formatAcceptanceScore(scoreValue, {
     provisional,
     lowCoverage,
   });
-  const tier = getAcceptanceScoreTier(rank.acceptanceScore);
+  const tier = getAcceptanceScoreTier(scoreValue);
   const tierWord =
     tier === "green"
       ? "keeper"
@@ -1178,28 +1199,46 @@ export function formatRankChoiceLabel(
   const coverageSuffix = lowCoverage
     ? pc.yellow(" · ? low phone coverage")
     : "";
-  return `${position} ${subject} ${pc.dim(`· score ${score} (${tierWord}) · ${rank.totalMembers.toLocaleString()} members · ${rank.nigerianPercentage.toFixed(1)}% Nigerian`)}${provisionalSuffix}${coverageSuffix}`;
+  const modeSuffix = scoreMode === "strict" ? pc.dim(" · strict") : "";
+  return `${position} ${subject} ${pc.dim(`· score ${score} (${tierWord}) · ${rank.totalMembers.toLocaleString()} members · ${rank.nigerianPercentage.toFixed(1)}% Nigerian`)}${provisionalSuffix}${coverageSuffix}${modeSuffix}`;
 }
 
 export function printRoomRank(
   room: Room,
   ranks: RoomGroupRank[],
   days: number,
-  options: { sortBy?: RoomRankSortField; sortOrder?: "asc" | "desc" } = {},
+  options: {
+    sortBy?: RoomRankSortField;
+    sortOrder?: "asc" | "desc";
+    scoreMode?: RoomRankScoreMode;
+  } = {},
 ): void {
   if (ranks.length === 0) {
     console.log(pc.yellow(`\nNo active groups found in room '${room.id}'.\n`));
     return;
   }
 
+  const scoreMode = options.scoreMode ?? "normal";
+  const modeLabel =
+    scoreMode === "compare"
+      ? " · COMPARE (normal / strict)"
+      : scoreMode === "strict"
+        ? " · STRICT (saved contacts removed)"
+        : "";
   console.log(
-    pc.cyan(`\nROOM RANK: ${room.id.toUpperCase()} (${ranks.length} groups)`),
+    pc.cyan(
+      `\nROOM RANK: ${room.id.toUpperCase()} (${ranks.length} groups)${modeLabel}`,
+    ),
   );
   const provisionalThresholdDays = getProvisionalThresholdDays(days);
   const isProvisional = (rank: RoomGroupRank) => isProvisionalRank(rank, days);
   const sortBy = options.sortBy ?? "acceptance-score";
   const sortOrder = options.sortOrder ?? "desc";
   const sortedRanks = sortRoomRanks(ranks, sortBy, sortOrder);
+  const scoreColumns =
+    scoreMode === "compare"
+      ? ["Score", "Strict"]
+      : [scoreMode === "strict" ? "Strict" : "Score"];
   const columns = [
     "Group",
     "In Group",
@@ -1210,7 +1249,7 @@ export function printRoomRank(
     "Msgs/day",
     "Eff/day",
     "Spam",
-    "Score",
+    ...scoreColumns,
   ];
   const rows = sortedRanks.map((rank) => {
     const novelNums = rank.novelNigerianCount ?? rank.newNigerianCount;
@@ -1218,6 +1257,24 @@ export function printRoomRank(
     // Only an explicit zero means nothing resolved; older rank data without
     // the field still prints the percentage it was computed from.
     const hasResolvedPhones = rank.identifiableMembers !== 0;
+    const scoreOptions = {
+      provisional: isProvisional(rank),
+      lowCoverage: hasLowPhoneCoverage(rank),
+    };
+    const normalScore = formatAcceptanceScore(
+      rank.acceptanceScore,
+      scoreOptions,
+    );
+    const strictScore = formatAcceptanceScore(
+      getRankScore(rank, "strict"),
+      scoreOptions,
+    );
+    const scoreCells =
+      scoreMode === "compare"
+        ? { Score: normalScore, Strict: strictScore }
+        : scoreMode === "strict"
+          ? { Strict: strictScore }
+          : { Score: normalScore };
     return {
       rank,
       cells: {
@@ -1232,10 +1289,7 @@ export function printRoomRank(
         "Msgs/day": rank.messagesPerDay.toFixed(2),
         "Eff/day": rank.effectiveMessagesPerDay.toFixed(2),
         Spam: `${Math.round(rank.spamShare * 100)}%`,
-        Score: formatAcceptanceScore(rank.acceptanceScore, {
-          provisional: isProvisional(rank),
-          lowCoverage: hasLowPhoneCoverage(rank),
-        }),
+        ...scoreCells,
       },
     };
   });
@@ -1295,6 +1349,19 @@ export function printRoomRank(
     console.log(
       pc.dim(
         `? Low phone coverage (<${Math.round(MIN_TRUSTWORTHY_PHONE_COVERAGE * 100)}% of members identifiable): the Nigerian percentage and score are uncertain.`,
+      ),
+    );
+  }
+  if (scoreMode === "compare") {
+    console.log(
+      pc.dim(
+        "Score is normal reach; Strict removes members already saved as contacts from audience reach.",
+      ),
+    );
+  } else if (scoreMode === "strict") {
+    console.log(
+      pc.dim(
+        "Strict removes members already saved as contacts from audience reach; sorting still defaults to the normal score.",
       ),
     );
   }

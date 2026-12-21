@@ -2134,6 +2134,11 @@ export interface RoomGroupRank {
   /** Share of conversation messages that look like spam, from 0 to 1. */
   spamShare: number;
   acceptanceScore: number;
+  /**
+   * The same score with members already saved as contacts removed from
+   * audience reach. Equal to acceptanceScore when no saved corpus is given.
+   */
+  strictAcceptanceScore?: number;
   joinedAtMs?: number | null;
   tenureDays?: number | null;
   observationDays?: number;
@@ -2666,6 +2671,7 @@ export async function rankRoomGroups(
         : undefined,
       spamShare,
       acceptanceScore: 0,
+      strictAcceptanceScore: 0,
       joinedAtMs,
       tenureDays: tenureDays === null ? null : Number(tenureDays.toFixed(1)),
       observationDays: Number(observationDays.toFixed(1)),
@@ -2754,14 +2760,17 @@ export async function rankRoomGroups(
           (rank.newNigerianCount + noveltyPriorJoiners),
       ),
     );
-    // Saved contacts are not new reach, so the identified pool is discounted
-    // before it is credited. Hidden members are expected to look like the
-    // group's posterior, so they contribute their expected count instead of
-    // nothing.
+    // Hidden members are expected to look like the group's posterior, so they
+    // contribute their expected count instead of nothing. The normal score
+    // credits the whole expected pool; the strict score first removes members
+    // whose numbers are already saved as contacts.
     const expectedNigerianCount =
+      rank.nigerianCount + hiddenMembers * purityPosterior;
+    const strictNigerianCount =
       Math.max(0, rank.nigerianCount - savedNigerianCount) +
       hiddenMembers * purityPosterior;
     const novelStock = expectedNigerianCount * noveltyRate;
+    const strictNovelStock = strictNigerianCount * noveltyRate;
     const incomingPrior = Math.max(5, Math.min(25, windowDays * 0.7));
     const incomingPurityPosterior = Math.min(
       1,
@@ -2777,6 +2786,7 @@ export async function rankRoomGroups(
 
     const purityGate = smoothstep(0.35, 0.85, purityPosterior);
     const audience = saturate(novelStock, reachHalfSaturation);
+    const strictAudience = saturate(strictNovelStock, reachHalfSaturation);
     const inflow =
       saturate(shrunkNovelPerDay, flowHalfSaturation) * incomingPurityPosterior;
     const liveness = saturate(
@@ -2787,13 +2797,16 @@ export async function rankRoomGroups(
       credibleInvitesPerDay(rank),
       inviteHalfSaturation,
     );
+    const supportScore = inflow * 4.0 + liveness * 1.5 + inviteReach * 1.0;
 
-    const rawScore =
-      purityGate *
-      (audience * 3.5 + inflow * 4.0 + liveness * 1.5 + inviteReach * 1.0);
+    const rawScore = purityGate * (audience * 3.5 + supportScore);
+    const strictRawScore = purityGate * (strictAudience * 3.5 + supportScore);
 
     rank.acceptanceScore = Number.isFinite(rawScore)
       ? Number(Math.min(10, Math.max(0, rawScore)).toFixed(1))
+      : 0;
+    rank.strictAcceptanceScore = Number.isFinite(strictRawScore)
+      ? Number(Math.min(10, Math.max(0, strictRawScore)).toFixed(1))
       : 0;
   }
 
