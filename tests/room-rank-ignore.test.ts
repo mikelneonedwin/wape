@@ -47,6 +47,8 @@ function makeRank(
     newNigerianPercentage: 40,
     uniqueInviteLinks: 0,
     messagesPerDay: 3,
+    effectiveMessagesPerDay: 3,
+    spamShare: 0,
     acceptanceScore: 5,
   };
 }

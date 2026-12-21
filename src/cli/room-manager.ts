@@ -1183,6 +1183,8 @@ export function printRoomRank(
     "New Nigerian",
     "Novel (N/L)",
     "Msgs/day",
+    "Eff/day",
+    "Spam",
     "Score",
   ];
   const rows = sortedRanks.map((rank) => {
@@ -1198,6 +1200,8 @@ export function printRoomRank(
         "New Nigerian": `${rank.newNigerianCount} (${rank.newNigerianPercentage.toFixed(1)}%)`,
         "Novel (N/L)": `${novelNums} / ${novelLinks}`,
         "Msgs/day": rank.messagesPerDay.toFixed(2),
+        "Eff/day": rank.effectiveMessagesPerDay.toFixed(2),
+        Spam: `${Math.round(rank.spamShare * 100)}%`,
         Score: formatAcceptanceScore(rank.acceptanceScore, isProvisional(rank)),
       },
     };

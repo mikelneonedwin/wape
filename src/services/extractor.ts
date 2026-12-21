@@ -5,6 +5,12 @@ import {
   normalizeWhatsAppOwnerLid,
 } from "./phone";
 import { saveRoom, type Room } from "./wape-store";
+import {
+  countBurst,
+  hashMessageText,
+  normalizeMessageTemplate,
+  type SenderBurst,
+} from "./spam";
 import { parseDateRange, type ExportFilterOptions } from "./chat-exporter";
 import {
   chunkRoundRobin,
@@ -1760,6 +1766,347 @@ export async function extractWhatsAppGroupLinks(
 
 export const MINIMUM_OBSERVATION_DAYS = 7;
 
+/**
+ * What the backup's message table can tell us about traffic. Older backups
+ * lack sender/from_me/message_type columns or the message_system table, so
+ * every anti-noise predicate is applied only when the schema supports it.
+ */
+interface MessageScanCapabilities {
+  hasSender: boolean;
+  hasFromMe: boolean;
+  hasMessageType: boolean;
+  hasMessageSystem: boolean;
+}
+
+function messageScanCapabilities(db: AppDatabase): MessageScanCapabilities {
+  let columns = new Set<string>();
+  try {
+    columns = new Set(
+      (
+        db.$client.query(`PRAGMA table_info(message)`).all() as {
+          name: string;
+        }[]
+      ).map((column) => column.name),
+    );
+  } catch {
+    // Treat an unreadable schema as the minimal one.
+  }
+  const hasTable = (name: string): boolean => {
+    try {
+      return (
+        db.$client
+          .query(
+            `SELECT 1 as ok FROM sqlite_master WHERE type = 'table' AND name = ?`,
+          )
+          .get(name) !== null
+      );
+    } catch {
+      return false;
+    }
+  };
+  return {
+    hasSender: columns.has("sender_jid_row_id"),
+    hasFromMe: columns.has("from_me"),
+    hasMessageType: columns.has("message_type"),
+    hasMessageSystem: hasTable("message_system"),
+  };
+}
+
+function rankMessageSelect(capabilities: MessageScanCapabilities): string {
+  return `SELECT
+        c.jid_row_id as groupJidRowId,
+        ${capabilities.hasSender ? "m.sender_jid_row_id" : "NULL"} as senderJidRowId,
+        m.text_data as textData,
+        (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) as timestamp
+      FROM message m
+      INNER JOIN chat c ON m.chat_row_id = c._id
+      ${capabilities.hasMessageSystem ? "LEFT JOIN message_system ms ON ms.message_row_id = m._id" : ""}`;
+}
+
+function rankMessageWhere(
+  capabilities: MessageScanCapabilities,
+  groupPlaceholders: string,
+): string {
+  const clauses = [
+    `c.jid_row_id IN (${groupPlaceholders})`,
+    `(CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?`,
+    `(CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?`,
+  ];
+  // Traffic is conversation only: system rows (joins, leaves, admin
+  // changes) and our own messages are not group activity.
+  if (capabilities.hasFromMe) clauses.push(`m.from_me = 0`);
+  if (capabilities.hasMessageType) {
+    clauses.push(`(m.message_type IS NULL OR m.message_type != 7)`);
+  }
+  if (capabilities.hasMessageSystem) clauses.push(`ms.message_row_id IS NULL`);
+  return clauses.join(" AND ");
+}
+
+export interface RankTraffic {
+  /** Conversation messages in the observed window. */
+  messages: number;
+  /** Distinct members who posted an invite link. */
+  inviteSenderCount: number;
+  /** Messages that look like spam: burst repeats or invite floods. */
+  spamMessages: number;
+  inviteCodes: Set<string>;
+}
+
+/**
+ * Scans one window of a group's message history. Only conversation counts:
+ * system rows and our own messages are filtered in SQL when the backup schema
+ * supports it. A sender's volume is not held against them; only messages that
+ * repeat one sender's long text or flood invite links inside a short burst are
+ * reported as spam, so the score can discount them.
+ */
+function scanRankTraffic(options: {
+  db: AppDatabase;
+  groupJidRowIds: number[];
+  cutoffSeconds: number;
+  nowSeconds: number;
+  startSecondsByGroup: Map<number, number>;
+  inviteStartSecondsByGroup: Map<number, number>;
+}): Map<number, RankTraffic> {
+  const {
+    db,
+    groupJidRowIds,
+    cutoffSeconds,
+    nowSeconds,
+    startSecondsByGroup,
+    inviteStartSecondsByGroup,
+  } = options;
+  const traffic = new Map<number, RankTraffic>();
+  for (const groupJidRowId of groupJidRowIds) {
+    traffic.set(groupJidRowId, {
+      messages: 0,
+      inviteSenderCount: 0,
+      spamMessages: 0,
+      inviteCodes: new Set(),
+    });
+  }
+  if (groupJidRowIds.length === 0) return traffic;
+
+  const capabilities = messageScanCapabilities(db);
+  const placeholders = groupJidRowIds.map(() => "?").join(",");
+  const queryStartSeconds = Math.max(
+    cutoffSeconds,
+    Math.min(
+      nowSeconds,
+      ...groupJidRowIds.map(
+        (groupJidRowId) =>
+          startSecondsByGroup.get(groupJidRowId) ?? cutoffSeconds,
+      ),
+    ),
+  );
+  const messageRowIter = db.$client
+    .query(
+      `${rankMessageSelect(capabilities)}
+      WHERE ${rankMessageWhere(capabilities, placeholders)}
+      ORDER BY m.timestamp ASC`,
+    )
+    .iterate(...groupJidRowIds, queryStartSeconds, nowSeconds) as Iterable<{
+    groupJidRowId: number;
+    senderJidRowId: number | null;
+    textData: string | null;
+    timestamp: number | null;
+  }>;
+
+  const inviteSendersByGroup = new Map<number, Set<number>>();
+  const burstTrafficByGroup = new Map<number, Map<number, SenderBurst>>();
+
+  for (const row of messageRowIter) {
+    if (row.timestamp === null || !Number.isFinite(row.timestamp)) continue;
+    const timestampSeconds = row.timestamp;
+    const observedStartSeconds =
+      startSecondsByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
+    const inviteStartSeconds =
+      inviteStartSecondsByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
+    if (timestampSeconds < inviteStartSeconds) continue;
+    const isObserved = timestampSeconds >= observedStartSeconds;
+    const entry = traffic.get(row.groupJidRowId);
+    if (!entry) continue;
+
+    let senderTraffic: SenderBurst | null = null;
+    if (row.senderJidRowId !== null) {
+      let senders = burstTrafficByGroup.get(row.groupJidRowId);
+      if (!senders) {
+        senders = new Map();
+        burstTrafficByGroup.set(row.groupJidRowId, senders);
+      }
+      senderTraffic = senders.get(row.senderJidRowId) ?? null;
+      if (!senderTraffic) {
+        senderTraffic = { invites: null, textBursts: new Map() };
+        senders.set(row.senderJidRowId, senderTraffic);
+      }
+    }
+
+    if (isObserved) entry.messages++;
+
+    if (row.textData && row.textData.includes("chat.whatsapp.com")) {
+      for (const match of row.textData.matchAll(
+        /chat\.whatsapp\.com\/([a-zA-Z0-9_-]+)/g,
+      )) {
+        if (match[1]) entry.inviteCodes.add(match[1]);
+      }
+      if (row.senderJidRowId !== null) {
+        let senders = inviteSendersByGroup.get(row.groupJidRowId);
+        if (!senders) {
+          senders = new Set();
+          inviteSendersByGroup.set(row.groupJidRowId, senders);
+        }
+        senders.add(row.senderJidRowId);
+      }
+      if (isObserved && senderTraffic) {
+        const burst = countBurst(senderTraffic.invites, timestampSeconds);
+        senderTraffic.invites = burst.state;
+        if (burst.isSpam) entry.spamMessages++;
+      }
+    }
+
+    // Repeating one long text is only spam when it happens in a rapid
+    // burst. The same text three times over a month is normal conversation;
+    // short repeats ("Lol", "❤") are chatter either way. Templates make
+    // lightly edited copies (numbers, links changed) count as the same text.
+    if (isObserved && senderTraffic && row.textData) {
+      const template = normalizeMessageTemplate(row.textData);
+      if (template.length >= 30) {
+        const hash = hashMessageText(template);
+        const burst = countBurst(
+          senderTraffic.textBursts.get(hash),
+          timestampSeconds,
+        );
+        senderTraffic.textBursts.set(hash, burst.state);
+        if (burst.isSpam) entry.spamMessages++;
+      }
+    }
+  }
+
+  for (const groupJidRowId of groupJidRowIds) {
+    const entry = traffic.get(groupJidRowId)!;
+    entry.inviteSenderCount =
+      inviteSendersByGroup.get(groupJidRowId)?.size ?? 0;
+  }
+  return traffic;
+}
+
+// A campaign needs the same sender and template in this many groups within a
+// day. Two groups is too common for ordinary announcements; the measured
+// distribution only turns into a clear blast from three upward.
+const CROSS_POST_MIN_GROUPS = 3;
+const CROSS_POST_WINDOW_SECONDS = 24 * 60 * 60;
+
+interface CrossPostEntry {
+  windowStart: number;
+  firstGroup: number;
+  firstCount: number;
+  otherGroups: Map<number, number> | null;
+}
+
+/**
+ * Finds senders who broadcast the same template across several groups in a
+ * day. This is the shape spam campaigns take: each copy looks ordinary inside
+ * one group, but the same account posting it in many groups at once is not
+ * conversation. Returns spam message counts per group.
+ */
+function scanCrossGroupSpam(options: {
+  db: AppDatabase;
+  cutoffSeconds: number;
+  nowSeconds: number;
+  startSecondsByGroup: Map<number, number>;
+}): Map<number, number> {
+  const { db, cutoffSeconds, nowSeconds, startSecondsByGroup } = options;
+  const capabilities = messageScanCapabilities(db);
+  const spamByGroup = new Map<number, number>();
+  if (!capabilities.hasSender) return spamByGroup;
+
+  // A community appears twice in a backup, as a root chat and as its
+  // announcement group, and the announcement group is the full record. Skip
+  // the root so one community cannot count as two groups in a campaign.
+  let hasChatGroupType: boolean;
+  try {
+    hasChatGroupType = (
+      db.$client.query(`PRAGMA table_info(chat)`).all() as { name: string }[]
+    ).some((column) => column.name === "group_type");
+  } catch {
+    hasChatGroupType = false;
+  }
+  const groupScope = `SELECT j._id FROM jid j JOIN chat ch ON ch.jid_row_id = j._id WHERE j.server = 'g.us'${hasChatGroupType ? " AND (ch.group_type IS NULL OR ch.group_type != 1)" : ""}`;
+
+  const entries = new Map<string, CrossPostEntry>();
+  try {
+    const messageRowIter = db.$client
+      .query(
+        `${rankMessageSelect(capabilities)}
+      WHERE ${rankMessageWhere(capabilities, groupScope)}
+      ORDER BY m.timestamp ASC`,
+      )
+      .iterate(cutoffSeconds, nowSeconds) as Iterable<{
+      groupJidRowId: number;
+      senderJidRowId: number | null;
+      textData: string | null;
+      timestamp: number | null;
+    }>;
+    for (const row of messageRowIter) {
+      if (row.senderJidRowId === null || !row.textData) continue;
+      if (row.timestamp === null || !Number.isFinite(row.timestamp)) continue;
+      const timestampSeconds = row.timestamp;
+      const observedStartSeconds =
+        startSecondsByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
+      if (timestampSeconds < observedStartSeconds) continue;
+      const template = normalizeMessageTemplate(row.textData);
+      // Invite-only posts are already measured by invite diversity, and short
+      // templates ("hi", "lol") would match half the room.
+      if (template.length < 30 || template.startsWith("invite:")) continue;
+      const key = `${row.senderJidRowId}:${hashMessageText(template)}`;
+      const entry = entries.get(key);
+      // Rows arrive in timestamp order, so a campaign cluster is a sliding
+      // day: a lone copy weeks earlier cannot disqualify today's blast, and
+      // copies spread past a day start a fresh cluster.
+      if (
+        !entry ||
+        timestampSeconds - entry.windowStart > CROSS_POST_WINDOW_SECONDS
+      ) {
+        entries.set(key, {
+          windowStart: timestampSeconds,
+          firstGroup: row.groupJidRowId,
+          firstCount: 1,
+          otherGroups: null,
+        });
+        continue;
+      }
+      if (entry.otherGroups) {
+        entry.otherGroups.set(
+          row.groupJidRowId,
+          (entry.otherGroups.get(row.groupJidRowId) ?? 0) + 1,
+        );
+      } else if (row.groupJidRowId !== entry.firstGroup) {
+        entry.otherGroups = new Map([
+          [entry.firstGroup, entry.firstCount],
+          [row.groupJidRowId, 1],
+        ]);
+      } else {
+        entry.firstCount++;
+      }
+    }
+  } catch {
+    // Backups without group chats or a jid table simply have no campaign
+    // signal; the per-group measures still stand.
+    return spamByGroup;
+  }
+
+  for (const entry of entries.values()) {
+    if (!entry.otherGroups) continue;
+    if (entry.otherGroups.size < CROSS_POST_MIN_GROUPS) continue;
+    for (const [groupJidRowId, count] of entry.otherGroups) {
+      spamByGroup.set(
+        groupJidRowId,
+        (spamByGroup.get(groupJidRowId) ?? 0) + count,
+      );
+    }
+  }
+  return spamByGroup;
+}
+
 export interface RoomGroupRank {
   groupJidRowId: number;
   subject: string;
@@ -1776,6 +2123,16 @@ export interface RoomGroupRank {
   novelNigerianCount?: number;
   novelInviteLinks?: number;
   messagesPerDay: number;
+  /**
+   * Messages per day after the spam discount. Raw conversation volume is
+   * never held against a chatty member; this only drops when burst repeats or
+   * invite floods are detected.
+   */
+  effectiveMessagesPerDay: number;
+  /** Distinct members who posted at least one invite link in the window. */
+  inviteSenderCount?: number;
+  /** Share of conversation messages that look like spam, from 0 to 1. */
+  spamShare: number;
   acceptanceScore: number;
   joinedAtMs?: number | null;
   tenureDays?: number | null;
@@ -1968,21 +2325,12 @@ export async function rankRoomGroups(
 
   const inviteLinksByGroup = new Map<number, Set<string>>();
   const messagesByGroup = new Map<number, number>();
-  const inviteRegex = /(?:https?:\/\/)?chat\.whatsapp\.com\/([a-zA-Z0-9_-]+)/gi;
-  const collectInvites = (groupJidRowId: number, textData: string | null) => {
-    if (!textData) return;
-    inviteRegex.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = inviteRegex.exec(textData)) !== null) {
-      if (!match[1]) continue;
-      let links = inviteLinksByGroup.get(groupJidRowId);
-      if (!links) {
-        links = new Set();
-        inviteLinksByGroup.set(groupJidRowId, links);
-      }
-      links.add(match[1]);
-    }
-  };
+  const inviteSenderCountByGroup = new Map<number, number>();
+  const spamMessagesByGroup = new Map<number, number>();
+  // Sender attribution is what makes the traffic measures honest. Backups
+  // without a sender column keep the old volume behaviour rather than being
+  // treated as having zero senders.
+  const capabilities = messageScanCapabilities(db);
 
   if (parallelRank) {
     for (const row of parallelRank) {
@@ -1996,6 +2344,11 @@ export async function rankRoomGroups(
         groupStats.newNigerianCount = row.newNigerianCount ?? 0;
       }
       messagesByGroup.set(row.groupJidRowId, row.messageCount ?? 0);
+      inviteSenderCountByGroup.set(
+        row.groupJidRowId,
+        row.inviteSenderCount ?? 0,
+      );
+      spamMessagesByGroup.set(row.groupJidRowId, row.spamMessageCount ?? 0);
       if (row.inviteCodes.length > 0) {
         inviteLinksByGroup.set(row.groupJidRowId, new Set(row.inviteCodes));
       }
@@ -2006,48 +2359,20 @@ export async function rankRoomGroups(
       // parallel worker: groups joined mid-window only count messages and
       // invites since the owner joined. Shared group history can now include
       // messages from before the join, so the per-group bound is load-bearing.
-      const queryStartSeconds = Math.max(
+      const scanned = scanRankTraffic({
+        db,
+        groupJidRowIds: statsJidRowIds,
         cutoffSeconds,
-        Math.min(
-          nowSeconds,
-          ...statsJidRowIds.map(
-            (groupJidRowId) =>
-              observedStartSecondsByGroup.get(groupJidRowId) ?? cutoffSeconds,
-          ),
-        ),
-      );
-      const messageRowIter = db.$client
-        .query(
-          `
-      SELECT
-        c.jid_row_id as groupJidRowId,
-        m.text_data as textData,
-        m.timestamp as timestamp
-      FROM message m
-      INNER JOIN chat c ON m.chat_row_id = c._id
-      WHERE c.jid_row_id IN (${placeholders})
-        AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?
-        AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?
-    `,
-        )
-        .iterate(...statsJidRowIds, queryStartSeconds, nowSeconds) as Iterable<{
-        groupJidRowId: number;
-        textData: string | null;
-        timestamp: number | null;
-      }>;
-      for (const row of messageRowIter) {
-        if (row.timestamp === null || !Number.isFinite(row.timestamp)) continue;
-        const timestampSeconds =
-          row.timestamp > 1000000000000 ? row.timestamp / 1000 : row.timestamp;
-        const observedStartSeconds =
-          observedStartSecondsByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
-        if (timestampSeconds < observedStartSeconds) continue;
-        messagesByGroup.set(
-          row.groupJidRowId,
-          (messagesByGroup.get(row.groupJidRowId) ?? 0) + 1,
-        );
-        if (row.textData && row.textData.includes("chat.whatsapp.com")) {
-          collectInvites(row.groupJidRowId, row.textData);
+        nowSeconds,
+        startSecondsByGroup: observedStartSecondsByGroup,
+        inviteStartSecondsByGroup,
+      });
+      for (const [groupJidRowId, traffic] of scanned) {
+        messagesByGroup.set(groupJidRowId, traffic.messages);
+        inviteSenderCountByGroup.set(groupJidRowId, traffic.inviteSenderCount);
+        spamMessagesByGroup.set(groupJidRowId, traffic.spamMessages);
+        if (traffic.inviteCodes.size > 0) {
+          inviteLinksByGroup.set(groupJidRowId, traffic.inviteCodes);
         }
       }
     } catch {
@@ -2166,56 +2491,48 @@ export async function rankRoomGroups(
     }
 
     try {
-      const messageRowIter = db.$client
-        .query(
-          `
-      SELECT
-        c.jid_row_id as groupJidRowId,
-        m.text_data as textData,
-        m.timestamp as timestamp
-      FROM message m
-      INNER JOIN chat c ON m.chat_row_id = c._id
-      WHERE c.jid_row_id IN (${shortPlaceholders})
-        AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?
-        AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?
-    `,
-        )
-        .iterate(
-          ...shortTenureGroupIds,
-          cutoffSeconds,
-          nowSeconds,
-        ) as Iterable<{
-        groupJidRowId: number;
-        textData: string | null;
-        timestamp: number | null;
-      }>;
-      const observedMessages = new Map<number, number>();
-      for (const groupJidRowId of shortTenureGroupIds) {
-        observedMessages.set(groupJidRowId, 0);
-        inviteLinksByGroup.set(groupJidRowId, new Set());
-      }
-      for (const row of messageRowIter) {
-        const observedStartMs = observedStartMsByGroup.get(row.groupJidRowId);
-        if (observedStartMs === undefined) continue;
-        if (row.timestamp === null || !Number.isFinite(row.timestamp)) {
-          continue;
-        }
-        const messageAtMs = timestampToMs(row.timestamp);
-        if (messageAtMs < observedStartMs || messageAtMs > nowMs) continue;
-        observedMessages.set(
-          row.groupJidRowId,
-          (observedMessages.get(row.groupJidRowId) ?? 0) + 1,
-        );
-        collectInvites(row.groupJidRowId, row.textData);
-      }
-      for (const groupJidRowId of shortTenureGroupIds) {
-        messagesByGroup.set(
+      const observedStartSecondsByGroup = new Map(
+        shortTenureGroupIds.map((groupJidRowId) => [
           groupJidRowId,
-          observedMessages.get(groupJidRowId) ?? 0,
-        );
+          (observedStartMsByGroup.get(groupJidRowId) ?? cutoffSeconds * 1000) /
+            1000,
+        ]),
+      );
+      const scanned = scanRankTraffic({
+        db,
+        groupJidRowIds: shortTenureGroupIds,
+        cutoffSeconds,
+        nowSeconds,
+        startSecondsByGroup: observedStartSecondsByGroup,
+        inviteStartSecondsByGroup: observedStartSecondsByGroup,
+      });
+      for (const [groupJidRowId, traffic] of scanned) {
+        messagesByGroup.set(groupJidRowId, traffic.messages);
+        inviteSenderCountByGroup.set(groupJidRowId, traffic.inviteSenderCount);
+        spamMessagesByGroup.set(groupJidRowId, traffic.spamMessages);
+        inviteLinksByGroup.set(groupJidRowId, traffic.inviteCodes);
       }
     } catch {
       // Keep the full window message counts if the observed recount fails
+    }
+  }
+
+  // Campaign spam is discovered across every group in the backup, then
+  // charged to the groups in this room.
+  if (capabilities.hasSender) {
+    const crossGroupSpam = scanCrossGroupSpam({
+      db,
+      cutoffSeconds,
+      nowSeconds,
+      startSecondsByGroup: observedStartSecondsByGroup,
+    });
+    for (const groupJidRowId of statsJidRowIds) {
+      const count = crossGroupSpam.get(groupJidRowId);
+      if (!count) continue;
+      spamMessagesByGroup.set(
+        groupJidRowId,
+        (spamMessagesByGroup.get(groupJidRowId) ?? 0) + count,
+      );
     }
   }
 
@@ -2256,6 +2573,20 @@ export async function rankRoomGroups(
       ? novelty.novelPhones
       : groupStats.newNigerianCount;
     const novelInviteLinks = novelty ? novelty.novelLinks : uniqueInviteLinks;
+    const conversationMessages = messagesByGroup.get(statsJidRowId) ?? 0;
+    const messagesPerDay = Number(
+      (conversationMessages / observationDays).toFixed(2),
+    );
+    const spamShare =
+      conversationMessages > 0
+        ? Number(
+            Math.min(
+              1,
+              (spamMessagesByGroup.get(statsJidRowId) ?? 0) /
+                conversationMessages,
+            ).toFixed(3),
+          )
+        : 0;
 
     return {
       groupJidRowId: group.jidRowId,
@@ -2274,11 +2605,14 @@ export async function rankRoomGroups(
       uniqueInviteLinks,
       novelNigerianCount,
       novelInviteLinks,
-      messagesPerDay: Number(
-        ((messagesByGroup.get(statsJidRowId) ?? 0) / observationDays).toFixed(
-          2,
-        ),
+      messagesPerDay,
+      effectiveMessagesPerDay: Number(
+        (messagesPerDay * (1 - spamShare)).toFixed(2),
       ),
+      inviteSenderCount: capabilities.hasSender
+        ? (inviteSenderCountByGroup.get(statsJidRowId) ?? 0)
+        : undefined,
+      spamShare,
       acceptanceScore: 0,
       joinedAtMs,
       tenureDays: tenureDays === null ? null : Number(tenureDays.toFixed(1)),
@@ -2295,15 +2629,28 @@ export async function rankRoomGroups(
       (rank) => (rank.novelNigerianCount ?? 0) / rank.observationDays,
     ),
   );
+  // References come from credible traffic, so a spam-blasted group cannot
+  // raise the bar for everyone else. The claimant is still discounted by its
+  // own spam share below.
   const messagesPerDayRef = Math.max(
     10,
-    ...ranked.map((rank) => rank.messagesPerDay),
+    ...ranked.map((rank) => rank.effectiveMessagesPerDay),
   );
-  const novelInvitesPerDay = (rank: (typeof ranked)[number]) =>
-    (rank.novelInviteLinks ?? 0) / rank.observationDays;
+  const novelInvitesPerDay = (rank: (typeof ranked)[number]) => {
+    const novel = rank.novelInviteLinks ?? 0;
+    const diverse = rank.inviteSenderCount;
+    // One sender can produce many "novel" links, so a sender count, when the
+    // backup can attribute senders, caps how much invite volume is credible.
+    return (
+      (diverse === undefined ? novel : Math.min(novel, diverse)) /
+      rank.observationDays
+    );
+  };
+  const credibleInvitesPerDay = (rank: (typeof ranked)[number]) =>
+    novelInvitesPerDay(rank) * (1 - rank.spamShare);
   const invitesPerDayRef = Math.max(
     5 / windowDays,
-    ...ranked.map(novelInvitesPerDay),
+    ...ranked.map(credibleInvitesPerDay),
   );
   const newMembersConfidencePrior = Math.max(5, Math.min(25, windowDays * 0.7));
   const membersConfidencePrior = 25;
@@ -2313,8 +2660,10 @@ export async function rankRoomGroups(
   // 1.2 Nigerian contact yield (sub-linear vs room/floor max)
   // 2.8 Recent novel Nigerian join rate (sub-linear vs room/floor max)
   // 1.2 Incoming Nigerian purity (Bayesian-damped new Nigerian %)
-  // 1.3 Group activity (log-scaled messages/day, gated by Nigerian ratio)
-  // 1.0 Novel invite volume (log-scaled novel invites/day, gated by Nigerian ratio)
+  // 1.3 Group activity (log-scaled conversation messages/day, gated by
+  // Nigerian ratio and discounted by the burst-spam share)
+  // 1.0 Novel invite volume (log-scaled novel invites/day, capped by the
+  // number of distinct members sharing them, gated by Nigerian ratio)
   for (const rank of ranked) {
     if (rank.totalMembers <= 0 || rank.nigerianCount <= 0) {
       rank.acceptanceScore = 0;
@@ -2355,14 +2704,25 @@ export async function rankRoomGroups(
         novelNigeriansPerDayRef,
       0.65,
     );
+    // Traffic credit is discounted by how much of the traffic is spam: a
+    // group only keeps the activity and invite points it can plausibly claim.
+    const credibility = 1 - rank.spamShare;
     const activitySignal =
-      (Math.log1p(Math.max(0, rank.messagesPerDay)) /
-        Math.log1p(messagesPerDayRef)) *
-      nigerianRatio;
+      Math.min(
+        1,
+        Math.log1p(Math.max(0, rank.messagesPerDay)) /
+          Math.log1p(messagesPerDayRef),
+      ) *
+      nigerianRatio *
+      credibility;
     const inviteSignal =
-      (Math.log1p(Math.max(0, novelInvitesPerDay(rank))) /
-        Math.log1p(invitesPerDayRef)) *
-      nigerianRatio;
+      Math.min(
+        1,
+        Math.log1p(Math.max(0, novelInvitesPerDay(rank))) /
+          Math.log1p(invitesPerDayRef),
+      ) *
+      nigerianRatio *
+      credibility;
 
     const rawScore =
       Math.pow(nigerianRatio, 1.25) * purityConfidence * 2.5 +
@@ -2611,6 +2971,8 @@ interface ParallelRankRow {
   newIdentifiableMembers: number;
   newNigerianCount: number;
   messageCount: number;
+  inviteSenderCount: number;
+  spamMessageCount: number;
   inviteCodes: string[];
 }
 
@@ -2661,6 +3023,8 @@ async function tryParallelRank(options: {
       "newIdentifiableMembers",
       "newNigerianCount",
       "messageCount",
+      "inviteSenderCount",
+      "spamMessageCount",
     ]) ||
     !rows.every((row) => Array.isArray(row.inviteCodes))
   ) {
