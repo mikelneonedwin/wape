@@ -2583,6 +2583,50 @@ describe("Group and Community Extractor", () => {
     expect(exitedSet.has(203)).toBe(true);
   });
 
+  it("marks groups you left or were removed from as exited in room ranks", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY AUTOINCREMENT, jid_row_id INTEGER UNIQUE, subject TEXT, group_type INTEGER, participation_status INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY AUTOINCREMENT, chat_row_id INTEGER NOT NULL, sender_jid_row_id INTEGER, from_me INTEGER, message_type INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+    sqlite.run(`
+      INSERT INTO jid (_id, user, server, type) VALUES
+        (1, '2348000000000', 's.whatsapp.net', 11),
+        (2, '2348011111111', 's.whatsapp.net', 0),
+        (3, '2348022222222', 's.whatsapp.net', 0);
+      INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id)
+        VALUES (101, 1), (101, 2), (101, 3), (102, 2), (102, 3);
+      INSERT INTO chat (_id, jid_row_id, subject, group_type, participation_status) VALUES
+        (1, 101, 'Still In', 0, 2),
+        (2, 102, 'Left Behind', 0, 3);
+    `);
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 101, subject: "Still In" },
+        { jidRowId: 102, subject: "Left Behind" },
+      ],
+      30,
+      1_800_000_000_000,
+    );
+
+    const bySubject = new Map(ranks.map((rank) => [rank.subject, rank]));
+    // The owner is a participant of 101, so it stays a candidate. For 102
+    // the chat says the group was left, so it is listed but not a candidate.
+    expect(bySubject.get("Still In")?.isExited).toBe(false);
+    expect(bySubject.get("Left Behind")?.isExited).toBe(true);
+  });
+
   it("silently migrates legacy group rowIds to unique WhatsApp JIDs when reliably resolvable", async () => {
     const { resolveRoomGroups } = await import("../src/services/extractor");
     const { getRoomById, saveRoom } =
@@ -4064,6 +4108,116 @@ describe("Chat Exporter & Search Service", () => {
       expect(strictOnly).toContain("STRICT");
       expect(strictOnly).toContain('"Strict":"2.0"');
       expect(strictOnly).not.toContain('"Score":');
+    } finally {
+      console.log = originalLog;
+      console.table = originalTable;
+      Object.defineProperty(process.stdout, "columns", {
+        configurable: true,
+        value: originalColumns,
+      });
+    }
+  });
+
+  it("shows exited groups in the red tier with exit instead of a score", async () => {
+    const {
+      filterRoomRanks,
+      formatRankChoiceLabel,
+      getScoreDisplayColor,
+      isProvisionalRank,
+      printRoomRank,
+      sortRoomRanks,
+    } = await import("../src/cli/room-manager");
+
+    const makeRank = (
+      subject: string,
+      acceptanceScore: number,
+      isExited?: boolean,
+    ) => ({
+      groupJidRowId: 1,
+      subject,
+      totalMembers: isExited ? 500 : 100,
+      identifiableMembers: 90,
+      nigerianCount: 90,
+      nigerianPercentage: 90,
+      newMembers: 10,
+      joinRatePerDay: 1,
+      newNigerianCount: 9,
+      newNigerianPercentage: 90,
+      uniqueInviteLinks: 0,
+      messagesPerDay: 5,
+      effectiveMessagesPerDay: 5,
+      spamShare: 0,
+      acceptanceScore,
+      tenureDays: 1,
+      isExited,
+    });
+    const stripAnsi = (value: string) =>
+      value.replace(
+        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
+        "",
+      );
+
+    const active = makeRank("Active Group", 2.1);
+    const exited = makeRank("Exited Group", 9.8, true);
+
+    // Exit is a red-tier fact, not a provisional estimate, so it is never
+    // dimmed with an asterisk or hidden by the provisional filter.
+    expect(getScoreDisplayColor(9.8, { exited: true })).toBe("red");
+    expect(isProvisionalRank(exited, 30)).toBe(false);
+    // Neither default filter hides an exited group, even a community one:
+    // the exit is the point of the row.
+    expect(
+      filterRoomRanks([{ ...exited, communityName: "Campus Community" }], {
+        days: 30,
+      }).map((rank) => rank.subject),
+    ).toEqual(["Exited Group"]);
+
+    // Exited groups sit at the bottom of every sort, whatever their stats.
+    expect(
+      sortRoomRanks([exited, active], "acceptance-score", "desc").map(
+        (rank) => rank.subject,
+      ),
+    ).toEqual(["Active Group", "Exited Group"]);
+    expect(
+      sortRoomRanks([active, exited], "acceptance-score", "asc").map(
+        (rank) => rank.subject,
+      ),
+    ).toEqual(["Active Group", "Exited Group"]);
+    expect(
+      sortRoomRanks([exited, active], "members", "desc").map(
+        (rank) => rank.subject,
+      ),
+    ).toEqual(["Active Group", "Exited Group"]);
+
+    const label = stripAnsi(formatRankChoiceLabel(exited, 0, 30));
+    expect(label).toContain("score exit (exited)");
+    expect(label).not.toContain("9.8");
+    expect(label).not.toContain("provisional");
+
+    const logs: string[] = [];
+    const originalLog = console.log;
+    const originalTable = console.table;
+    const originalColumns = process.stdout.columns;
+    Object.defineProperty(process.stdout, "columns", {
+      configurable: true,
+      value: 220,
+    });
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    console.table = (data: unknown) => {
+      logs.push(JSON.stringify(data));
+    };
+    try {
+      printRoomRank(
+        { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
+        [active, exited],
+        30,
+      );
+      const output = stripAnsi(logs.join("\n"));
+      expect(output).toContain('"Score":"exit"');
+      expect(output).not.toContain('"Score":"9.8"');
+      expect(output).toContain("exit marks groups you are no longer in");
     } finally {
       console.log = originalLog;
       console.table = originalTable;

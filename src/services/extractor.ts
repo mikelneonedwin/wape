@@ -2133,6 +2133,13 @@ export interface RoomGroupRank {
   inviteSenderCount?: number;
   /** Share of conversation messages that look like spam, from 0 to 1. */
   spamShare: number;
+  /**
+   * True when the backup shows the owner is no longer in the group, whether
+   * they left it or were removed. The group is still listed, but it is not a
+   * candidate, so the rank table shows it in the red tier with `exit` instead
+   * of a score and sorts it after every group still joined.
+   */
+  isExited?: boolean;
   acceptanceScore: number;
   /**
    * The same score with members already saved as contacts removed from
@@ -2182,6 +2189,14 @@ export async function rankRoomGroups(
   const placeholders = statsJidRowIds.map(() => "?").join(",");
 
   const selfJidRowIds = await getSelfJidRowIds(db);
+  // A group the owner has left or been removed from still exists in the
+  // backup as a chat, but it is not a candidate to join. Like tenure
+  // detection, this needs a strong self signal so a guessed owner row never
+  // marks someone else's group as exited.
+  const exitedGroupIds =
+    selfJidRowIds.size > 0
+      ? getExitedGroupJids(db, statsJidRowIds)
+      : new Set<number>();
   const joinedAtByGroup = getOwnerJoinedAtByGroup(
     db,
     statsJidRowIds,
@@ -2670,6 +2685,7 @@ export async function rankRoomGroups(
         ? (inviteSenderCountByGroup.get(statsJidRowId) ?? 0)
         : undefined,
       spamShare,
+      isExited: exitedGroupIds.has(statsJidRowId),
       acceptanceScore: 0,
       strictAcceptanceScore: 0,
       joinedAtMs,

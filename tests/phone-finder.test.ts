@@ -709,7 +709,7 @@ describe("rank phone picker ladder", () => {
     expect(getScoreDisplayColor(7.5)).toBe("white");
     expect(getScoreDisplayColor(5)).toBe("yellow");
     expect(getScoreDisplayColor(1)).toBe("red");
-    expect(getScoreDisplayColor(9.5, true)).toBe("dim");
+    expect(getScoreDisplayColor(9.5, { provisional: true })).toBe("dim");
 
     const stripAnsi = (value: string) =>
       value.replace(
