@@ -1222,8 +1222,10 @@ describe("Group and Community Extractor", () => {
     const { Database } = await import("bun:sqlite");
     const { drizzle } = await import("drizzle-orm/bun-sqlite");
     const schema = await import("../src/db/schema");
-    const { extractNigerianNumbersFromGroups } =
-      await import("../src/services/extractor");
+    const {
+      extractNigerianNumbersFromGroups,
+      extractNigerianNumbersWithGroupMapping,
+    } = await import("../src/services/extractor");
 
     const sqlite = new Database(":memory:");
     sqlite.run(`
@@ -1271,6 +1273,13 @@ describe("Group and Community Extractor", () => {
     expect(numbers.has("+2348022222222")).toBe(true);
     expect(numbers.has("+2348033333333")).toBe(true);
     expect(numbers.has("+2348044444444")).toBe(true);
+
+    const { groupCurrentPhonesMap } =
+      await extractNigerianNumbersWithGroupMapping(db, [100]);
+    expect(Array.from(groupCurrentPhonesMap.get(100) ?? []).sort()).toEqual([
+      "+2348011111111",
+      "+2348044444444",
+    ]);
   });
 
   it("ranks room groups by members and calculates recent Nigerian join growth", async () => {

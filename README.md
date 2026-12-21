@@ -167,7 +167,7 @@ cat leads.txt | xargs wape source -i
 
 ### 6. Sync Devices (`wape sync`)
 
-Sync `wape.db` and `config.json` between two devices on the same local network. Run the same command with the same sync ID on both machines. `wape` discovers peers with a UDP broadcast, exchanges a normalized snapshot over HTTP, and merges contacts, list memberships, provenance, rooms, links, ignored groups, room rank ignores, comparisons, and config settings by their stable natural keys rather than local database row IDs.
+Sync `wape.db` and `config.json` between two devices on the same local network. Run the same command with the same sync ID on both machines. `wape` discovers peers with a UDP broadcast, exchanges a normalized snapshot over HTTP, and merges contacts, list memberships, provenance, rooms, links, ignored groups, room rank ignores, comparisons, monitored contacts and their sightings, and config settings by their stable natural keys rather than local database row IDs.
 
 ```bash
 # On the first device
@@ -336,6 +336,35 @@ wape groups ignored
 # Interactively unmark / restore previously ignored groups
 wape groups unignore
 ```
+
+---
+
+## 📌 Monitored Contacts (`wape monitor`)
+
+Pin a contact once, and every later scan that covers a group they belong to tells you the first time wape sees them in it. The check runs on every scan path (general ad-hoc scans, room scans, bundles, and one-off backup scans), and only groups actually covered by that scan are considered.
+
+```bash
+# Start watching contacts (any accepted Nigerian number spelling)
+wape monitor add 08123456789
+wape monitor add 08123456789 08098765432
+wape pin add 08123456789
+
+# List monitored contacts with known group counts and last sighting
+wape monitor list
+wape monitor
+
+# Stop watching
+wape monitor remove 08123456789
+```
+
+When a scan finds a monitored contact in a group wape had not seen them in before, it prints an alert alongside the scan output:
+
+```
+🔔 Monitored contact in new group:
+   0812 345 6789 just joined "Group ABC"
+```
+
+Each contact-group pair is reported once. Adding a monitor folds in the groups wape already knows for that contact from earlier scans, so only genuinely new appearances are announced, and a scan that skips provenance (`--stdout`) still remembers what it reported. Monitors and their sightings live in `wape.db` and travel between devices with `wape sync`.
 
 ---
 
@@ -518,6 +547,6 @@ export WAPE_HOME="/path/to/custom/wape/dir"
 
 Directory structure:
 
-- `wape.db`: Embedded SQLite database containing all contact indexes, list memberships, room definitions, group mappings, provenance relations, saved links, and comparisons.
+- `wape.db`: Embedded SQLite database containing all contact indexes, list memberships, room definitions, group mappings, provenance relations, saved links, comparisons, and monitored contacts.
 - `config.json`: Global environment configuration (decryption key, backup path, and default comparison rooms).
 - `lists/`: Plain-text contact lists exported or imported by rooms and custom list commands.
