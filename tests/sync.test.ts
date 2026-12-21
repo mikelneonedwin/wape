@@ -4,8 +4,12 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
   applySyncSnapshot,
+  createSyncSession,
   createSyncSnapshot,
   getSyncIdHash,
+  openSyncPayload,
+  sealSyncPayload,
+  selectSyncAddresses,
 } from "../src/services/sync";
 import {
   findKnownOneoffLabel,
@@ -321,5 +325,74 @@ describe("wape sync snapshots", () => {
   it("hashes sync IDs consistently", () => {
     expect(getSyncIdHash("My Sync")).toBe(getSyncIdHash("my sync"));
     expect(getSyncIdHash("My Sync")).not.toBe(getSyncIdHash("other"));
+  });
+});
+
+describe("wape sync transport", () => {
+  it("seals and opens a payload with the same session", () => {
+    const session = createSyncSession("round trip", "nonce-a");
+    const sealed = sealSyncPayload(session, {
+      hostname: "laptop",
+      httpPort: 1234,
+      snapshot: createSyncSnapshot(),
+    });
+    const opened = openSyncPayload(session, sealed);
+    expect(opened).toMatchObject({ hostname: "laptop", httpPort: 1234 });
+  });
+
+  it("rejects a payload opened with the wrong sync ID", () => {
+    const session = createSyncSession("round trip", "nonce-a");
+    const sealed = sealSyncPayload(session, {
+      hostname: "laptop",
+      httpPort: 1234,
+      snapshot: createSyncSnapshot(),
+    });
+    expect(() =>
+      openSyncPayload(createSyncSession("other id", "nonce-a"), sealed),
+    ).toThrow();
+  });
+
+  it("rejects a payload opened with the wrong nonce", () => {
+    const session = createSyncSession("round trip", "nonce-a");
+    const sealed = sealSyncPayload(session, {
+      hostname: "laptop",
+      httpPort: 1234,
+      snapshot: createSyncSnapshot(),
+    });
+    expect(() =>
+      openSyncPayload(createSyncSession("round trip", "nonce-b"), sealed),
+    ).toThrow();
+  });
+
+  it("rejects tampered ciphertext", () => {
+    const session = createSyncSession("round trip", "nonce-a");
+    const sealed = sealSyncPayload(session, {
+      hostname: "laptop",
+      httpPort: 1234,
+      snapshot: createSyncSnapshot(),
+    });
+    const tampered = {
+      ...sealed,
+      data: Buffer.from("tampered").toString("base64url"),
+    };
+    expect(() => openSyncPayload(session, tampered)).toThrow();
+  });
+
+  it("orders sync addresses with routable IPv4 first", () => {
+    expect(
+      selectSyncAddresses({
+        addresses: [
+          "fe80::1",
+          "::1",
+          "2001:db8::5",
+          "192.168.1.5",
+          "192.168.1.5",
+        ],
+      }),
+    ).toEqual(["192.168.1.5", "2001:db8::5", "::1"]);
+    expect(selectSyncAddresses({ host: "10.0.0.7" })).toEqual(["10.0.0.7"]);
+    expect(
+      selectSyncAddresses({ addresses: ["fe80::1"], host: "fe80::2" }),
+    ).toEqual([]);
   });
 });
