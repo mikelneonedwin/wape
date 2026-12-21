@@ -9,3 +9,4 @@ lock.txt
 test_*.txt
 *.crypt*
 dist/
+config.bat

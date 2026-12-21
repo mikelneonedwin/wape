@@ -315,6 +315,29 @@ function initWapeDbSchema(db: Database): void {
       completed_at INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS monitored_contacts (
+      phone TEXT PRIMARY KEY,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS monitor_group_sightings (
+      phone TEXT NOT NULL,
+      group_jid TEXT NOT NULL,
+      group_subject TEXT NOT NULL,
+      first_seen_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL,
+      PRIMARY KEY (phone, group_jid)
+    );
+
+    CREATE VIEW IF NOT EXISTS known_monitor_groups AS
+      SELECT ms.phone AS phone, ms.group_jid AS group_jid
+      FROM monitor_group_sightings ms
+      UNION
+      SELECT c.phone AS phone, LOWER(g.jid) AS group_jid
+      FROM contact_group_sources cgs
+      JOIN contacts c ON c.id = cgs.contact_id
+      JOIN groups g ON g.id = cgs.group_id;
+
     CREATE INDEX IF NOT EXISTS idx_contacts_phone ON contacts(phone);
     CREATE INDEX IF NOT EXISTS idx_groups_jid ON groups(jid);
     CREATE INDEX IF NOT EXISTS idx_room_groups_room ON room_groups(room_id);
