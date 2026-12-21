@@ -4100,7 +4100,7 @@ describe("Chat Exporter & Search Service", () => {
       logs.length = 0;
       printRoomRank(
         { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
-        [olderContacts],
+        [olderContacts, fresher],
         30,
         { scoreMode: "strict" },
       );
@@ -4108,6 +4108,23 @@ describe("Chat Exporter & Search Service", () => {
       expect(strictOnly).toContain("STRICT");
       expect(strictOnly).toContain('"Strict":"2.0"');
       expect(strictOnly).not.toContain('"Score":');
+      // The strict view sorts by the strict score by default.
+      expect(strictOnly.indexOf("Fresher")).toBeLessThan(
+        strictOnly.indexOf("OlderContacts"),
+      );
+
+      logs.length = 0;
+      printRoomRank(
+        { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
+        [olderContacts, fresher],
+        30,
+        { scoreMode: "strict", sortBy: "acceptance-score" },
+      );
+      const strictWithSortOverride = stripAnsi(logs.join("\n"));
+      // An explicit --sort-by still wins over the view's default.
+      expect(strictWithSortOverride.indexOf("OlderContacts")).toBeLessThan(
+        strictWithSortOverride.indexOf("Fresher"),
+      );
     } finally {
       console.log = originalLog;
       console.table = originalTable;

@@ -1264,7 +1264,11 @@ export function printRoomRank(
   );
   const provisionalThresholdDays = getProvisionalThresholdDays(days);
   const isProvisional = (rank: RoomGroupRank) => isProvisionalRank(rank, days);
-  const sortBy = options.sortBy ?? "acceptance-score";
+  // The table follows the score it shows: the strict view sorts by the
+  // strict score unless --sort-by asks for another field.
+  const sortBy =
+    options.sortBy ??
+    (scoreMode === "strict" ? "strict-acceptance-score" : "acceptance-score");
   const sortOrder = options.sortOrder ?? "desc";
   const sortedRanks = sortRoomRanks(ranks, sortBy, sortOrder);
   const scoreColumns =
@@ -1401,7 +1405,7 @@ export function printRoomRank(
   } else if (scoreMode === "strict") {
     console.log(
       pc.dim(
-        "Strict removes members already saved as contacts from audience reach; sorting still defaults to the normal score.",
+        "Strict removes members already saved as contacts from audience reach; the table follows the strict score unless --sort-by picks another field.",
       ),
     );
   }
