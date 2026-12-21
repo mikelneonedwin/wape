@@ -753,6 +753,24 @@ export function getContactsFromList(listName: string): Set<string> {
   return new Set(rows.map((r) => r.phone));
 }
 
+/**
+ * Every phone number already saved as a contact, normalized, in one query.
+ * Room ranking uses it to discount members the owner already knows, so a
+ * large group made of old contacts cannot claim them as reach again.
+ */
+export function getSavedContactPhones(): Set<string> {
+  const db = getWapeDb();
+  const rows = db.query(`SELECT phone FROM contacts`).all() as {
+    phone: string;
+  }[];
+  const phones = new Set<string>();
+  for (const row of rows) {
+    const normalized = normalizeNigerianPhoneNumber(row.phone);
+    if (normalized) phones.add(normalized);
+  }
+  return phones;
+}
+
 export function saveContactsToList(
   listName: string,
   contacts: Set<string>,

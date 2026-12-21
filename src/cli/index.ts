@@ -96,6 +96,7 @@ import {
   getRoomById,
   getRoomRankIgnores,
   getRooms,
+  getSavedContactPhones,
   getSavedLinks,
   getSavedLinksFile,
   getLastAdhocScanFile,
@@ -2256,6 +2257,7 @@ roomCmd
         }
         const ranks = await rankRoomGroups(db, rankGroups, days, nowMs, {
           noveltyByGroup,
+          savedPhones: getSavedContactPhones(),
         });
         if (options?.ignore) {
           const saved = await manageRoomRankIgnores({
