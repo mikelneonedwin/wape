@@ -64,6 +64,7 @@ import {
   printRoomsTable,
   removeGroupsFromRoomInteractive,
   ROOM_RANK_SORT_FIELDS,
+  type RoomRankScoreMode,
 } from "./room-manager";
 import { runRankPhoneLocator } from "./phone-locator";
 import { resolveAdbDevice } from "../services/phone-device";
@@ -96,6 +97,7 @@ import {
   getRoomById,
   getRoomRankIgnores,
   getRooms,
+  getSavedContactPhones,
   getSavedLinks,
   getSavedLinksFile,
   getLastAdhocScanFile,
@@ -2063,7 +2065,7 @@ roomCmd
   )
   .option(
     "-s, --sort-by <field>",
-    "Sort by acceptance-score, members, nigerian-count, nigerian-percent, new-members, join-rate, new-nigerian-count, new-nigerian-percent, unique-invite-links, or messages-per-day (default: acceptance-score)",
+    "Sort by acceptance-score, strict-acceptance-score, members, nigerian-count, nigerian-percent, new-members, join-rate, new-nigerian-count, new-nigerian-percent, unique-invite-links, or messages-per-day (default: acceptance-score)",
     "acceptance-score",
   )
   .option(
@@ -2097,6 +2099,14 @@ roomCmd
     "Include groups with a provisional score (tenure under 7 days, or under --days when --days is smaller; left out by default)",
   )
   .option(
+    "--strict",
+    "Treat members already saved as contacts as no reach at all, so only people I do not know yet count toward audience. Off by default",
+  )
+  .option(
+    "--compare",
+    "Show the normal score and the strict score side by side, each in its own colour. Implies the strict view",
+  )
+  .option(
     "--ignore",
     "Interactively pick groups to leave out of this room's rank table and phone picker (current ignores are pre-checked, so unchecking restores them)",
   )
@@ -2119,6 +2129,8 @@ roomCmd
         includeCommunities?: boolean;
         includeProvisional?: boolean;
         ignore?: boolean;
+        strict?: boolean;
+        compare?: boolean;
       },
     ) => {
       try {
@@ -2188,6 +2200,12 @@ roomCmd
           process.exit(1);
         }
         const sortOrder: "asc" | "desc" = requestedSortOrder;
+        // --compare wins over --strict: it shows both scores anyway.
+        const scoreMode: RoomRankScoreMode = options?.compare
+          ? "compare"
+          : options?.strict
+            ? "strict"
+            : "normal";
 
         const interactiveTerminal =
           Boolean(process.stdout.isTTY) && Boolean(process.stdin.isTTY);
@@ -2256,6 +2274,7 @@ roomCmd
         }
         const ranks = await rankRoomGroups(db, rankGroups, days, nowMs, {
           noveltyByGroup,
+          savedPhones: getSavedContactPhones(),
         });
         if (options?.ignore) {
           const saved = await manageRoomRankIgnores({
@@ -2312,7 +2331,11 @@ roomCmd
         if (ignoredRanks.length > 0 && ranksAfterIgnores.length > 0) {
           console.log(pc.dim(`\n${formatIgnoredNote(ignoredRanks.length)}`));
         }
-        printRoomRank(room, visibleRanks, days, { sortBy, sortOrder });
+        printRoomRank(room, visibleRanks, days, {
+          sortBy,
+          sortOrder,
+          scoreMode,
+        });
 
         const locateRequested =
           options?.locate === true || options?.relocate === true;
@@ -2344,6 +2367,7 @@ roomCmd
             days,
             driver,
             relocate: options?.relocate ?? false,
+            scoreMode,
           });
         }
       } catch (error) {
