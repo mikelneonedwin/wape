@@ -1154,9 +1154,8 @@ const roomRankSortValues: Record<
 };
 
 /**
- * Sorts ranked groups exactly the way the printed rank table does, so the
- * interactive phone picker and the table always show the same ladder in
- * the same order.
+ * Sorts ranked groups by one field, the way the printed rank table and the
+ * interactive phone picker order their rows.
  */
 export function sortRoomRanks(
   ranks: RoomGroupRank[],
@@ -1180,6 +1179,29 @@ export function sortRoomRanks(
       sensitivity: "base",
     });
   });
+}
+
+/**
+ * The order of the printed rank table: the same field and direction the
+ * table uses, including its default of the shown score descending, so
+ * anything quoting a group's table row number agrees with the table.
+ */
+export function sortRanksForRankTable(
+  ranks: RoomGroupRank[],
+  options: {
+    sortBy?: RoomRankSortField;
+    sortOrder?: "asc" | "desc";
+    scoreMode?: RoomRankScoreMode;
+  } = {},
+): RoomGroupRank[] {
+  // The table follows the score it shows: the strict view sorts by the
+  // strict score unless --sort-by asks for another field.
+  const sortBy =
+    options.sortBy ??
+    (options.scoreMode === "strict"
+      ? "strict-acceptance-score"
+      : "acceptance-score");
+  return sortRoomRanks(ranks, sortBy, options.sortOrder ?? "desc");
 }
 
 export function formatRankPosition(
@@ -1232,7 +1254,7 @@ export function formatRankChoiceLabel(
     ? pc.yellow(" · ? low phone coverage")
     : "";
   const modeSuffix = scoreMode === "strict" ? pc.dim(" · strict") : "";
-  return `${position} ${subject} ${pc.dim(`· score ${score} (${tierWord}) · ${rank.totalMembers.toLocaleString()} members · ${rank.nigerianPercentage.toFixed(1)}% Nigerian`)}${provisionalSuffix}${coverageSuffix}${modeSuffix}`;
+  return `${position} ${pc.dim(formatTenureDays(rank))} ${subject} ${pc.dim(`· score ${score} (${tierWord}) · ${rank.totalMembers.toLocaleString()} members · ${rank.nigerianPercentage.toFixed(1)}% Nigerian`)}${provisionalSuffix}${coverageSuffix}${modeSuffix}`;
 }
 
 export function printRoomRank(
@@ -1264,13 +1286,11 @@ export function printRoomRank(
   );
   const provisionalThresholdDays = getProvisionalThresholdDays(days);
   const isProvisional = (rank: RoomGroupRank) => isProvisionalRank(rank, days);
-  // The table follows the score it shows: the strict view sorts by the
-  // strict score unless --sort-by asks for another field.
-  const sortBy =
-    options.sortBy ??
-    (scoreMode === "strict" ? "strict-acceptance-score" : "acceptance-score");
-  const sortOrder = options.sortOrder ?? "desc";
-  const sortedRanks = sortRoomRanks(ranks, sortBy, sortOrder);
+  const sortedRanks = sortRanksForRankTable(ranks, {
+    sortBy: options.sortBy,
+    sortOrder: options.sortOrder,
+    scoreMode,
+  });
   const scoreColumns =
     scoreMode === "compare"
       ? ["Score", "Strict"]
@@ -1348,7 +1368,7 @@ export function printRoomRank(
         ),
       0,
     );
-  const indexWidth = String(rows.length - 1).length;
+  const indexWidth = String(rows.length).length;
   const bordersAndPadding = 4 * (columns.length + 1) + 1;
   // Colour escape codes count towards console.table's raw cell width even
   // though they take no space on screen, so reserve the widest hidden width
@@ -1368,11 +1388,19 @@ export function printRoomRank(
       : `${chars.slice(0, Math.max(1, groupWidth - 1)).join("")}…`;
   };
 
+  // Keyed by row number instead of using the array index, so the table's
+  // first column counts from 1 and matches the numbers the phone picker
+  // quotes for the same groups.
   console.table(
-    rows.map(({ rank, cells }) => ({
-      ...cells,
-      Group: colorRankGroupName(truncate(cells.Group), rank.communityName),
-    })),
+    Object.fromEntries(
+      rows.map(({ rank, cells }, index) => [
+        index + 1,
+        {
+          ...cells,
+          Group: colorRankGroupName(truncate(cells.Group), rank.communityName),
+        },
+      ]),
+    ),
   );
 
   if (sortedRanks.some(isProvisional)) {

@@ -12,9 +12,11 @@ import {
   formatRankChoiceLabel,
   formatRankPosition,
   getProvisionalThresholdDays,
+  isExitedRank,
   isProvisionalRank,
-  sortRoomRanks,
+  sortRanksForRankTable,
   type RoomRankScoreMode,
+  type RoomRankSortField,
 } from "./room-manager";
 import { searchCheckbox } from "./prompt";
 
@@ -72,44 +74,82 @@ function pickerScoreMode(scoreMode?: RoomRankScoreMode): "normal" | "strict" {
 /**
  * Orders the picker ladder from the lowest acceptance score upward, so the
  * groups most likely worth leaving sit at the top where the review session
- * starts, whatever order the printed table was sorted in.
+ * starts, whatever order the printed table was sorted in. The ladder is the
+ * table read from the bottom up, so each group's table number falls as the
+ * ladder is walked downward, ties included. Groups you have exited stay
+ * last, since they are not candidates whatever the order.
  */
 export function sortRanksForPhonePicker(
   ranks: RoomGroupRank[],
   scoreMode?: RoomRankScoreMode,
 ): RoomGroupRank[] {
-  return sortRoomRanks(
-    ranks,
-    pickerScoreMode(scoreMode) === "strict"
-      ? "strict-acceptance-score"
-      : "acceptance-score",
-    "asc",
+  const bottomUp = sortRanksForRankTable(ranks, {
+    scoreMode: pickerScoreMode(scoreMode),
+  }).reverse();
+  return [
+    ...bottomUp.filter((rank) => !isExitedRank(rank)),
+    ...bottomUp.filter(isExitedRank),
+  ];
+}
+
+/**
+ * The row number each group holds in the printed rank table, keyed by the
+ * rank object. The locate ladder runs from the lowest score upward while the
+ * table is usually the other way round, so the picker quotes this number
+ * rather than its own position to stay cross-referenceable with the table.
+ */
+export function getRankTablePositions(
+  ranks: RoomGroupRank[],
+  options: {
+    sortBy?: RoomRankSortField;
+    sortOrder?: "asc" | "desc";
+    scoreMode?: RoomRankScoreMode;
+  } = {},
+): Map<RoomGroupRank, number> {
+  return new Map(
+    sortRanksForRankTable(ranks, options).map((rank, index) => [
+      rank,
+      index + 1,
+    ]),
   );
 }
 
 /**
  * Builds the locate picker choices, disabling every group that an earlier
  * pass already located on the phone so it cannot be picked twice in one
- * run.
+ * run. Located groups are struck through so a finished row reads as
+ * finished at a glance instead of relying on the dim suffix alone.
  */
 export function buildRankPickerChoices(options: {
   ranks: RoomGroupRank[];
   locatedGroupIds: Set<string>;
   days: number;
   scoreMode?: RoomRankScoreMode;
+  sortBy?: RoomRankSortField;
+  sortOrder?: "asc" | "desc";
+  tablePositions?: Map<RoomGroupRank, number>;
 }): { name: string; value: number; disabled?: string }[] {
+  const tablePositions =
+    options.tablePositions ??
+    getRankTablePositions(options.ranks, {
+      sortBy: options.sortBy,
+      sortOrder: options.sortOrder,
+      scoreMode: options.scoreMode,
+    });
   return options.ranks.map((rank, index) => {
     const alreadyLocated = options.locatedGroupIds.has(
       String(rank.groupJidRowId),
     );
     const label = formatRankChoiceLabel(
       rank,
-      index,
+      (tablePositions.get(rank) ?? index + 1) - 1,
       options.days,
       pickerScoreMode(options.scoreMode),
     );
     return {
-      name: alreadyLocated ? `${label}${pc.dim(" · already located")}` : label,
+      name: alreadyLocated
+        ? `${pc.strikethrough(label)}${pc.dim(" · already located")}`
+        : label,
       value: index,
       disabled: alreadyLocated ? "Already located" : undefined,
     };
@@ -147,11 +187,18 @@ export async function runRankPhoneLocator(options: {
   pickNextIndices?: (maxSelections: number) => Promise<number[] | null>;
   relocate?: boolean;
   scoreMode?: RoomRankScoreMode;
+  sortBy?: RoomRankSortField;
+  sortOrder?: "asc" | "desc";
 }): Promise<void> {
   const findGroups = options.findGroups ?? findGroupsOnPhone;
   const { room, days, driver } = options;
   const scoreMode = pickerScoreMode(options.scoreMode);
   const pickerRanks = sortRanksForPhonePicker(options.ranks, scoreMode);
+  const tablePositions = getRankTablePositions(options.ranks, {
+    sortBy: options.sortBy,
+    sortOrder: options.sortOrder,
+    scoreMode,
+  });
   const provisionalThresholdDays = getProvisionalThresholdDays(days);
   const provisionalCount = pickerRanks.filter((rank) =>
     isProvisionalRank(rank, days),
@@ -193,6 +240,7 @@ export async function runRankPhoneLocator(options: {
           locatedGroupIds,
           days,
           scoreMode,
+          tablePositions,
         }),
       });
       return selected.length > 0 ? selected : null;
@@ -216,7 +264,12 @@ export async function runRankPhoneLocator(options: {
     if (batchRanks.length === 0) break;
 
     const positionFor = (rank: RoomGroupRank): string =>
-      formatRankPosition(rank, pickerRanks.indexOf(rank), days, scoreMode);
+      formatRankPosition(
+        rank,
+        (tablePositions.get(rank) ?? 1) - 1,
+        days,
+        scoreMode,
+      );
 
     console.log(
       pc.cyan(
