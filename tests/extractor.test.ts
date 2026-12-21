@@ -2029,9 +2029,14 @@ describe("Group and Community Extractor", () => {
     });
     const saved = ranks.find((rank) => rank.subject === "Saved Group")!;
     const fresh = ranks.find((rank) => rank.subject === "Fresh Group")!;
+    // The default score ignores the saved corpus, so both groups still match.
+    expect(saved.acceptanceScore).toBe(fresh.acceptanceScore);
+    // The strict score removes saved members from audience reach.
+    expect(saved.strictAcceptanceScore!).toBeLessThan(
+      fresh.strictAcceptanceScore!,
+    );
     // The displayed percentage stays raw and honest.
     expect(saved.nigerianPercentage).toBe(fresh.nigerianPercentage);
-    expect(saved.acceptanceScore).toBeLessThan(fresh.acceptanceScore);
   });
 
   it("keeps a group's score stable when other groups enter the room", async () => {
@@ -3964,6 +3969,101 @@ describe("Chat Exporter & Search Service", () => {
       expect(output).toContain("8.4?");
       expect(output).toContain("n/a");
       expect(output).toContain("Low phone coverage");
+    } finally {
+      console.log = originalLog;
+      console.table = originalTable;
+      Object.defineProperty(process.stdout, "columns", {
+        configurable: true,
+        value: originalColumns,
+      });
+    }
+  });
+
+  it("shows normal and strict scores side by side in compare mode", async () => {
+    const { getRankScore, printRoomRank, sortRoomRanks } =
+      await import("../src/cli/room-manager");
+    const logs: string[] = [];
+    const originalLog = console.log;
+    const originalTable = console.table;
+    const originalColumns = process.stdout.columns;
+    Object.defineProperty(process.stdout, "columns", {
+      configurable: true,
+      value: 220,
+    });
+    console.log = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    console.table = (data: unknown) => {
+      logs.push(JSON.stringify(data));
+    };
+
+    const makeRank = (
+      subject: string,
+      acceptanceScore: number,
+      strictAcceptanceScore: number,
+    ) => ({
+      groupJidRowId: 1,
+      subject,
+      totalMembers: 100,
+      identifiableMembers: 90,
+      nigerianCount: 90,
+      nigerianPercentage: 90,
+      newMembers: 10,
+      joinRatePerDay: 1,
+      newNigerianCount: 9,
+      newNigerianPercentage: 90,
+      uniqueInviteLinks: 0,
+      messagesPerDay: 5,
+      effectiveMessagesPerDay: 5,
+      spamShare: 0,
+      acceptanceScore,
+      strictAcceptanceScore,
+    });
+    const stripAnsi = (value: string) =>
+      value.replace(
+        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
+        "",
+      );
+
+    try {
+      const olderContacts = makeRank("OlderContacts", 8, 2);
+      const fresher = makeRank("Fresher", 5, 4);
+      expect(getRankScore(olderContacts, "normal")).toBe(8);
+      expect(getRankScore(olderContacts, "strict")).toBe(2);
+      // Sorting by the strict field reorders groups the normal score hides.
+      expect(
+        sortRoomRanks(
+          [olderContacts, fresher],
+          "strict-acceptance-score",
+          "desc",
+        ).map((rank) => rank.subject),
+      ).toEqual(["Fresher", "OlderContacts"]);
+
+      printRoomRank(
+        { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
+        [olderContacts, fresher],
+        30,
+        { scoreMode: "compare" },
+      );
+      const compared = stripAnsi(logs.join("\n"));
+      expect(compared).toContain("COMPARE");
+      expect(compared).toContain('"Score":"8.0"');
+      expect(compared).toContain('"Strict":"2.0"');
+      expect(compared).toContain('"Score":"5.0"');
+      expect(compared).toContain('"Strict":"4.0"');
+      expect(compared).toContain("Strict removes members already saved");
+
+      logs.length = 0;
+      printRoomRank(
+        { id: "test", groupNames: [], createdAt: 0, updatedAt: 0 },
+        [olderContacts],
+        30,
+        { scoreMode: "strict" },
+      );
+      const strictOnly = stripAnsi(logs.join("\n"));
+      expect(strictOnly).toContain("STRICT");
+      expect(strictOnly).toContain('"Strict":"2.0"');
+      expect(strictOnly).not.toContain('"Score":');
     } finally {
       console.log = originalLog;
       console.table = originalTable;
