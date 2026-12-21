@@ -1357,6 +1357,277 @@ describe("Group and Community Extractor", () => {
     expect(ranks[1]?.acceptanceScore).toBe(0.5);
   });
 
+  it("counts only conversation and discounts spam-heavy traffic", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY AUTOINCREMENT, chat_row_id INTEGER, sender_jid_row_id INTEGER, from_me INTEGER, message_type INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE message_system (message_row_id INTEGER PRIMARY KEY, action_type INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+    sqlite.run(`
+      INSERT INTO jid (_id, user, server) VALUES
+        (1, '2348011111111', 's.whatsapp.net'),
+        (2, '2348022222222', 's.whatsapp.net'),
+        (3, '2348033333333', 's.whatsapp.net');
+      INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id)
+        VALUES (101, 1), (101, 2), (101, 3), (102, 1), (102, 2), (102, 3);
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (201, 101, 'Spammy Group', 0),
+        (202, 102, 'Honest Group', 0);
+    `);
+
+    const nowSeconds = 1_800_000_000;
+    const recentSeconds = nowSeconds - 5 * 24 * 60 * 60;
+    const values: string[] = [];
+    let messageId = 1;
+    // Spammy: one sender blasts the same long text, plus system rows and our
+    // own messages that must not count as group activity.
+    for (let i = 0; i < 60; i++) {
+      values.push(
+        `(${messageId++}, 201, 1, 0, 0, 'Buy followers now at a discount, dm me for details', ${recentSeconds * 1000})`,
+      );
+    }
+    for (let i = 0; i < 40; i++) {
+      values.push(
+        `(${messageId++}, 201, NULL, 0, 7, NULL, ${recentSeconds * 1000})`,
+      );
+      sqlite.run(
+        `INSERT INTO message_system (message_row_id) VALUES (${messageId - 1});`,
+      );
+    }
+    for (let i = 0; i < 5; i++) {
+      values.push(
+        `(${messageId++}, 201, 1, 1, 0, 'my own message', ${recentSeconds * 1000})`,
+      );
+    }
+    // Honest: ten senders each talk with varied text.
+    const topics = [
+      "alpha",
+      "bravo",
+      "charlie",
+      "delta",
+      "echo",
+      "foxtrot",
+      "golf",
+      "hotel",
+      "india",
+      "juliet",
+    ];
+    for (let sender = 1; sender <= 10; sender++) {
+      for (let i = 0; i < 10; i++) {
+        values.push(
+          `(${messageId++}, 202, ${sender}, 0, 0, '${topics[i]} is worth discussing in detail today', ${recentSeconds * 1000})`,
+        );
+      }
+    }
+    sqlite.run(
+      `INSERT INTO message (_id, chat_row_id, sender_jid_row_id, from_me, message_type, text_data, timestamp) VALUES ${values.join(",")};`,
+    );
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 101, subject: "Spammy Group" },
+        { jidRowId: 102, subject: "Honest Group" },
+      ],
+      30,
+      nowSeconds * 1000,
+    );
+
+    const spammy = ranks.find((rank) => rank.subject === "Spammy Group")!;
+    const honest = ranks.find((rank) => rank.subject === "Honest Group")!;
+    // 60 conversation messages over 30 days: system rows and own messages
+    // are not group activity.
+    expect(spammy.messagesPerDay).toBe(2);
+    expect(spammy.spamShare).toBeGreaterThan(0.9);
+    expect(spammy.effectiveMessagesPerDay).toBeLessThan(spammy.messagesPerDay);
+    expect(honest.spamShare).toBe(0);
+    expect(honest.acceptanceScore).toBeGreaterThan(spammy.acceptanceScore);
+  });
+
+  it("caps invite credit by the number of distinct invite senders", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY AUTOINCREMENT, chat_row_id INTEGER, sender_jid_row_id INTEGER, from_me INTEGER, message_type INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+    sqlite.run(`
+      INSERT INTO jid (_id, user, server) VALUES
+        (1, '2348011111111', 's.whatsapp.net'),
+        (2, '2348022222222', 's.whatsapp.net'),
+        (3, '2348033333333', 's.whatsapp.net'),
+        (4, '2348044444444', 's.whatsapp.net'),
+        (5, '2348055555555', 's.whatsapp.net');
+      INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id)
+        VALUES (101, 1), (101, 2), (101, 3), (101, 4), (101, 5),
+               (102, 1), (102, 2), (102, 3), (102, 4), (102, 5);
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (201, 101, 'Blaster Group', 0),
+        (202, 102, 'Sharer Group', 0);
+    `);
+
+    const nowSeconds = 1_800_000_000;
+    const recentSeconds = nowSeconds - 5 * 24 * 60 * 60;
+    const values: string[] = [];
+    let messageId = 1;
+    // One sender posts ten different invite codes.
+    for (let i = 0; i < 10; i++) {
+      values.push(
+        `(${messageId++}, 201, 1, 0, 0, 'join https://chat.whatsapp.com/Blast${i}', ${recentSeconds * 1000})`,
+      );
+    }
+    // Five senders post two different invite codes each.
+    for (let sender = 1; sender <= 5; sender++) {
+      for (let i = 0; i < 2; i++) {
+        values.push(
+          `(${messageId++}, 202, ${sender}, 0, 0, 'join https://chat.whatsapp.com/Share${sender}${i}', ${recentSeconds * 1000})`,
+        );
+      }
+    }
+    sqlite.run(
+      `INSERT INTO message (_id, chat_row_id, sender_jid_row_id, from_me, message_type, text_data, timestamp) VALUES ${values.join(",")};`,
+    );
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [
+        { jidRowId: 101, subject: "Blaster Group" },
+        { jidRowId: 102, subject: "Sharer Group" },
+      ],
+      30,
+      nowSeconds * 1000,
+      {
+        noveltyByGroup: new Map([
+          [101, { novelPhones: 0, novelLinks: 10 }],
+          [102, { novelPhones: 0, novelLinks: 10 }],
+        ]),
+      },
+    );
+
+    const blaster = ranks.find((rank) => rank.subject === "Blaster Group")!;
+    const sharer = ranks.find((rank) => rank.subject === "Sharer Group")!;
+    expect(blaster.inviteSenderCount).toBe(1);
+    expect(sharer.inviteSenderCount).toBe(5);
+    // Both groups saw ten novel links, but only the sharer's links come from
+    // several members, so the blaster cannot claim the full invite signal.
+    expect(sharer.acceptanceScore).toBeGreaterThan(blaster.acceptanceScore);
+  });
+
+  it("charges cross-group campaign copies to every group in the room", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { rankRoomGroups } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE jid_map (lid_row_id INTEGER PRIMARY KEY, jid_row_id INTEGER NOT NULL, sort_id INTEGER);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY, jid_row_id INTEGER, subject TEXT, group_type INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY AUTOINCREMENT, chat_row_id INTEGER, sender_jid_row_id INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+    `);
+    sqlite.run(`
+      INSERT INTO jid (_id, user, server) VALUES
+        (101, '120363000000000101', 'g.us'),
+        (102, '120363000000000102', 'g.us'),
+        (103, '120363000000000103', 'g.us'),
+        (104, '120363000000000104', 'g.us'),
+        (1, '2348011111111', 's.whatsapp.net'),
+        (2, '2348022222222', 's.whatsapp.net'),
+        (3, '2348033333333', 's.whatsapp.net'),
+        (4, '2348044444444', 's.whatsapp.net'),
+        (5, '2348055555555', 's.whatsapp.net');
+      INSERT INTO chat (_id, jid_row_id, subject, group_type) VALUES
+        (201, 101, 'Campaign A', 0),
+        (202, 102, 'Campaign B', 0),
+        (203, 103, 'Campaign C', 0),
+        (204, 104, 'Quiet Group', 0);
+    `);
+    for (const groupJid of [101, 102, 103, 104]) {
+      for (let user = 1; user <= 5; user++) {
+        sqlite.run(
+          `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id) VALUES (?, ?)`,
+          [groupJid, user],
+        );
+      }
+    }
+
+    const nowSeconds = 1_800_000_000;
+    const base = nowSeconds - 2 * 24 * 60 * 60;
+    // Sender 1 broadcasts one pitch into three groups within an hour.
+    sqlite.run(
+      `INSERT INTO message (chat_row_id, sender_jid_row_id, text_data, timestamp) VALUES
+        (201, 1, 'Instant loan approval, no collateral, dm me on telegram now', ${base * 1000}),
+        (202, 1, 'Instant loan approval, no collateral, dm me on telegram now', ${(base + 600) * 1000}),
+        (203, 1, 'Instant loan approval, no collateral, dm me on telegram now', ${(base + 1800) * 1000}),
+        (201, 2, 'Please I need friends around ikorodu, dm me', ${base * 1000}),
+        (202, 2, 'Please I need friends around ikorodu, dm me', ${(base + 300) * 1000});`,
+    );
+    // Each group also has ordinary varied conversation so it is not empty.
+    const topics = [
+      "school",
+      "market",
+      "football",
+      "weather",
+      "music",
+      "family",
+      "work",
+      "travel",
+      "food",
+      "movies",
+    ];
+    for (let i = 0; i < 10; i++) {
+      sqlite.run(
+        `INSERT INTO message (chat_row_id, sender_jid_row_id, text_data, timestamp) VALUES (?, ?, ?, ?)`,
+        [
+          201 + (i % 4),
+          3 + (i % 3),
+          `ordinary conversation about ${topics[i]} with some detail`,
+          (base + i) * 1000,
+        ],
+      );
+    }
+
+    const db = drizzle({ client: sqlite, schema });
+    const ranks = await rankRoomGroups(
+      db,
+      [101, 102, 103, 104].map((jidRowId) => ({
+        jidRowId,
+        subject: `Group ${jidRowId}`,
+      })),
+      30,
+      nowSeconds * 1000,
+    );
+    const byJid = new Map(ranks.map((rank) => [rank.groupJidRowId, rank]));
+    // Three groups in a day is a campaign; two groups is ordinary reposting.
+    expect(byJid.get(101)!.spamShare).toBeGreaterThan(0);
+    expect(byJid.get(102)!.spamShare).toBeGreaterThan(0);
+    expect(byJid.get(103)!.spamShare).toBeGreaterThan(0);
+    expect(byJid.get(104)!.spamShare).toBe(0);
+    expect(byJid.get(101)!.effectiveMessagesPerDay).toBeLessThan(
+      byJid.get(101)!.messagesPerDay,
+    );
+  });
+
   it("uses a community root's announcement record for its rank statistics", async () => {
     const { Database } = await import("bun:sqlite");
     const { drizzle } = await import("drizzle-orm/bun-sqlite");
@@ -3238,6 +3509,8 @@ describe("Chat Exporter & Search Service", () => {
             newNigerianPercentage: 81.3,
             uniqueInviteLinks: 3,
             messagesPerDay: 12.5,
+            effectiveMessagesPerDay: 12.5,
+            spamShare: 0,
             acceptanceScore: 8.4,
           },
         ],
@@ -3302,6 +3575,8 @@ describe("Chat Exporter & Search Service", () => {
       newNigerianPercentage: 90,
       uniqueInviteLinks: 0,
       messagesPerDay: 5,
+      effectiveMessagesPerDay: 5,
+      spamShare: 0,
       acceptanceScore,
       tenureDays,
     });
@@ -3395,6 +3670,8 @@ describe("Chat Exporter & Search Service", () => {
       newNigerianPercentage: 40,
       uniqueInviteLinks: 0,
       messagesPerDay: 3,
+      effectiveMessagesPerDay: 3,
+      spamShare: 0,
       acceptanceScore: 5,
       tenureDays,
     });
@@ -3500,6 +3777,8 @@ describe("Chat Exporter & Search Service", () => {
             newNigerianPercentage: 80,
             uniqueInviteLinks: 3,
             messagesPerDay: 5,
+            effectiveMessagesPerDay: 5,
+            spamShare: 0,
             acceptanceScore: 8.2,
           },
           {
@@ -3514,6 +3793,8 @@ describe("Chat Exporter & Search Service", () => {
             newNigerianPercentage: 20,
             uniqueInviteLinks: 1,
             messagesPerDay: 1,
+            effectiveMessagesPerDay: 1,
+            spamShare: 0,
             acceptanceScore: 3.1,
           },
         ],
@@ -3545,6 +3826,8 @@ describe("Chat Exporter & Search Service", () => {
             newNigerianPercentage: 20,
             uniqueInviteLinks: 1,
             messagesPerDay: 1,
+            effectiveMessagesPerDay: 1,
+            spamShare: 0,
             acceptanceScore: 2.5,
           },
           {
@@ -3559,6 +3842,8 @@ describe("Chat Exporter & Search Service", () => {
             newNigerianPercentage: 80,
             uniqueInviteLinks: 3,
             messagesPerDay: 5,
+            effectiveMessagesPerDay: 5,
+            spamShare: 0,
             acceptanceScore: 8.2,
           },
         ],

@@ -1,5 +1,11 @@
 import { Database } from "bun:sqlite";
 import { normalizeNigerianPhoneNumber } from "./phone";
+import {
+  countBurst,
+  hashMessageText,
+  normalizeMessageTemplate,
+  type SenderBurst,
+} from "./spam";
 
 // Parallel extractor chunks. SQL mirrors the primary queries in
 // extractor.ts (keep in sync); failures report back for sequential fallback.
@@ -129,6 +135,28 @@ function participantPhoneRows(
   }
 }
 
+function tableExists(db: Database, name: string): boolean {
+  return (
+    db
+      .query(
+        `SELECT 1 as ok FROM sqlite_master WHERE type = 'table' AND name = ?`,
+      )
+      .get(name) !== null
+  );
+}
+
+function messageColumns(db: Database): Set<string> {
+  try {
+    return new Set(
+      (db.query(`PRAGMA table_info(message)`).all() as { name: string }[]).map(
+        (column) => column.name,
+      ),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
 function handleRankChunk(db: Database, req: WorkerRequest) {
   const jids = req.jids ?? [];
   const cutoffSeconds = req.cutoffSeconds ?? 0;
@@ -206,6 +234,25 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
       ...jids.map((jid) => inviteStartByGroup.get(jid) ?? cutoffSeconds),
     ),
   );
+  // Traffic only counts conversation: system rows (joins, leaves, admin
+  // changes) and our own messages are not group activity. Older backups may
+  // not have these columns or the message_system table, so each predicate is
+  // applied only when the schema supports it.
+  const columns = messageColumns(db);
+  const hasSender = columns.has("sender_jid_row_id");
+  const hasFromMe = columns.has("from_me");
+  const hasMessageType = columns.has("message_type");
+  const hasMessageSystem = tableExists(db, "message_system");
+  const whereClauses = [
+    `c.jid_row_id IN (${placeholders})`,
+    `(CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?`,
+    `(CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?`,
+  ];
+  if (hasFromMe) whereClauses.push(`m.from_me = 0`);
+  if (hasMessageType) {
+    whereClauses.push(`(m.message_type IS NULL OR m.message_type != 7)`);
+  }
+  if (hasMessageSystem) whereClauses.push(`ms.message_row_id IS NULL`);
   // No local fallback here: a failure must report back so the caller runs
   // its sequential path, which has the invite-only fallback query. Rows are
   // streamed and filtered per group so short tenure groups only count
@@ -214,36 +261,54 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
     .query(
       `SELECT
            c.jid_row_id as groupJidRowId,
+           ${hasSender ? "m.sender_jid_row_id" : "NULL"} as senderJidRowId,
            m.text_data as textData,
-           m.timestamp as timestamp
+           (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) as timestamp
          FROM message m
          INNER JOIN chat c ON m.chat_row_id = c._id
-         WHERE c.jid_row_id IN (${placeholders})
-           AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) >= ?
-           AND (CASE WHEN m.timestamp > 1000000000000 THEN m.timestamp / 1000.0 ELSE m.timestamp END) <= ?`,
+         ${hasMessageSystem ? "LEFT JOIN message_system ms ON ms.message_row_id = m._id" : ""}
+         WHERE ${whereClauses.join(" AND ")}
+         ORDER BY m.timestamp ASC`,
     )
     .iterate(...jids, queryCutoffSeconds, nowSeconds) as Iterable<{
     groupJidRowId: number;
+    senderJidRowId: number | null;
     textData: string | null;
     timestamp: number | null;
   }>;
 
   const messagesByGroup = new Map<number, number>();
+  const inviteSendersByGroup = new Map<number, Set<number>>();
   const invitesByGroup = new Map<number, Set<string>>();
+  const spamMessagesByGroup = new Map<number, number>();
+  const burstTrafficByGroup = new Map<number, Map<number, SenderBurst>>();
   for (const row of messageRowIter) {
     if (row.timestamp === null || !Number.isFinite(row.timestamp)) continue;
-    const timestampSeconds =
-      row.timestamp > 1000000000000 ? row.timestamp / 1000 : row.timestamp;
+    const timestampSeconds = row.timestamp;
     const observedStartSeconds =
       startByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
     const inviteStartSeconds =
       inviteStartByGroup.get(row.groupJidRowId) ?? cutoffSeconds;
     if (timestampSeconds < inviteStartSeconds) continue;
-    if (timestampSeconds >= observedStartSeconds) {
+    const isObserved = timestampSeconds >= observedStartSeconds;
+    if (isObserved) {
       messagesByGroup.set(
         row.groupJidRowId,
         (messagesByGroup.get(row.groupJidRowId) ?? 0) + 1,
       );
+    }
+    let traffic: SenderBurst | null = null;
+    if (row.senderJidRowId !== null) {
+      let senders = burstTrafficByGroup.get(row.groupJidRowId);
+      if (!senders) {
+        senders = new Map();
+        burstTrafficByGroup.set(row.groupJidRowId, senders);
+      }
+      traffic = senders.get(row.senderJidRowId) ?? null;
+      if (!traffic) {
+        traffic = { invites: null, textBursts: new Map() };
+        senders.set(row.senderJidRowId, traffic);
+      }
     }
     if (row.textData && row.textData.includes("chat.whatsapp.com")) {
       let codes = invitesByGroup.get(row.groupJidRowId);
@@ -253,6 +318,45 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
       }
       for (const code of collectInviteCodes([row.textData])) {
         codes.add(code);
+      }
+      if (row.senderJidRowId !== null) {
+        let senders = inviteSendersByGroup.get(row.groupJidRowId);
+        if (!senders) {
+          senders = new Set();
+          inviteSendersByGroup.set(row.groupJidRowId, senders);
+        }
+        senders.add(row.senderJidRowId);
+      }
+      if (isObserved && traffic) {
+        const burst = countBurst(traffic.invites, timestampSeconds);
+        traffic.invites = burst.state;
+        if (burst.isSpam) {
+          spamMessagesByGroup.set(
+            row.groupJidRowId,
+            (spamMessagesByGroup.get(row.groupJidRowId) ?? 0) + 1,
+          );
+        }
+      }
+    }
+    // Repeating one long text is only spam when it happens in a rapid
+    // burst. The same text three times over a month is normal conversation;
+    // short repeats ("Lol", "❤") are chatter either way. Templates make
+    // lightly edited copies (numbers, links changed) count as the same text.
+    if (isObserved && traffic && row.textData) {
+      const template = normalizeMessageTemplate(row.textData);
+      if (template.length >= 30) {
+        const hash = hashMessageText(template);
+        const burst = countBurst(
+          traffic.textBursts.get(hash),
+          timestampSeconds,
+        );
+        traffic.textBursts.set(hash, burst.state);
+        if (burst.isSpam) {
+          spamMessagesByGroup.set(
+            row.groupJidRowId,
+            (spamMessagesByGroup.get(row.groupJidRowId) ?? 0) + 1,
+          );
+        }
       }
     }
   }
@@ -271,6 +375,8 @@ function handleRankChunk(db: Database, req: WorkerRequest) {
       newIdentifiableMembers: s?.newIdentifiableMembers ?? 0,
       newNigerianCount: s?.newNigerianCount ?? 0,
       messageCount: messagesByGroup.get(groupJidRowId) ?? 0,
+      inviteSenderCount: inviteSendersByGroup.get(groupJidRowId)?.size ?? 0,
+      spamMessageCount: spamMessagesByGroup.get(groupJidRowId) ?? 0,
       inviteCodes: Array.from(invitesByGroup.get(groupJidRowId) ?? []),
     };
   });
