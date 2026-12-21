@@ -2111,6 +2111,13 @@ export interface RoomGroupRank {
   groupJidRowId: number;
   subject: string;
   communityName?: string | null;
+  /**
+   * True when the row is the community itself, meaning its root chat or its
+   * announcement group. A plain group that merely belongs to a community has
+   * a communityName but neither flag.
+   */
+  isCommunityRoot?: boolean;
+  isAnnouncement?: boolean;
   totalMembers: number;
   identifiableMembers?: number;
   nigerianCount: number;
@@ -2157,6 +2164,8 @@ export async function rankRoomGroups(
     jidRowId: number;
     subject: string;
     communityName?: string | null;
+    isCommunityRoot?: boolean;
+    isAnnouncement?: boolean;
     /**
      * Chat whose participant record describes this group. A community root
      * carries only the members you can see, while its announcement group
@@ -2664,6 +2673,8 @@ export async function rankRoomGroups(
       groupJidRowId: group.jidRowId,
       subject: group.subject,
       communityName: group.communityName ?? null,
+      isCommunityRoot: group.isCommunityRoot,
+      isAnnouncement: group.isAnnouncement,
       totalMembers: groupStats.totalMembers,
       identifiableMembers: groupStats.identifiableMembers,
       nigerianCount: groupStats.nigerianCount,

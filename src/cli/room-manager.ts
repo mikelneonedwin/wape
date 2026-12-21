@@ -1039,15 +1039,17 @@ function normalizeRankGroupName(name: string): string {
 }
 
 /**
- * The rank table and phone picker show a group's name in blue when it
- * belongs to a community, and in white when it is a pure group chat, so
- * the row colour alone says what is being ranked.
+ * The rank table and phone picker show a community's own rows (its root chat
+ * and announcement group) in blue, and every other row in white. A plain
+ * group that merely belongs to a community stays white, so blue marks what is
+ * a community rather than what is inside one.
  */
-function colorRankGroupName(
-  name: string,
-  communityName?: string | null,
-): string {
-  return communityName != null ? pc.blue(name) : pc.white(name);
+function isCommunityRank(rank: RoomGroupRank): boolean {
+  return rank.isCommunityRoot === true || rank.isAnnouncement === true;
+}
+
+function colorRankGroupName(name: string, isCommunity: boolean): string {
+  return isCommunity ? pc.blue(name) : pc.white(name);
 }
 
 /**
@@ -1247,7 +1249,7 @@ export function formatRankChoiceLabel(
           : "leave";
   const subject = colorRankGroupName(
     normalizeRankGroupName(rank.subject),
-    rank.communityName,
+    isCommunityRank(rank),
   );
   const provisionalSuffix = provisional ? pc.yellow(" · * provisional") : "";
   const coverageSuffix = lowCoverage
@@ -1374,8 +1376,8 @@ export function printRoomRank(
   // though they take no space on screen, so reserve the widest hidden width
   // of the colours used.
   const groupColorOverhead = Math.max(
-    colorRankGroupName("", "community").length,
-    colorRankGroupName("", null).length,
+    colorRankGroupName("", true).length,
+    colorRankGroupName("", false).length,
   );
   const groupWidth = Math.max(
     8,
@@ -1397,7 +1399,10 @@ export function printRoomRank(
         index + 1,
         {
           ...cells,
-          Group: colorRankGroupName(truncate(cells.Group), rank.communityName),
+          Group: colorRankGroupName(
+            truncate(cells.Group),
+            isCommunityRank(rank),
+          ),
         },
       ]),
     ),

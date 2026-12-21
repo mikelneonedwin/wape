@@ -1328,6 +1328,12 @@ describe("Group and Community Extractor", () => {
           communityName: "Campus Community",
         },
         { jidRowId: 101, subject: "Larger Group", communityName: null },
+        {
+          jidRowId: 103,
+          subject: "Campus Root",
+          communityName: "Campus Community",
+          isCommunityRoot: true,
+        },
       ],
       30,
       nowSeconds * 1000,
@@ -1336,11 +1342,18 @@ describe("Group and Community Extractor", () => {
     expect(ranks.map((rank) => rank.subject)).toEqual([
       "Larger Group",
       "Smaller Group",
+      "Campus Root",
     ]);
-    // Community membership rides along so the rank table can colour
-    // community groups differently from pure group chats.
+    // Community membership rides along so groups inside a community stay
+    // identifiable, while the root flag marks the community's own row, which
+    // is what the rank table colours blue.
     expect(ranks[0]?.communityName).toBeNull();
     expect(ranks[1]?.communityName).toBe("Campus Community");
+    expect(ranks[1]?.isCommunityRoot).toBeUndefined();
+    expect(ranks[1]?.isAnnouncement).toBeUndefined();
+    const communityRoot = ranks.find((rank) => rank.subject === "Campus Root");
+    expect(communityRoot?.isCommunityRoot).toBe(true);
+    expect(communityRoot?.isAnnouncement).toBeUndefined();
     expect(ranks[0]?.totalMembers).toBe(3);
     expect(ranks[0]?.nigerianCount).toBe(2);
     expect(ranks[0]?.nigerianPercentage).toBe(66.7);
