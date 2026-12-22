@@ -1,3 +1,5 @@
+import { isAnnouncementGroupLike } from "../services/extract/community-names";
+import { getRoomTargetListName } from "../services/store/rooms";
 import { getRoomGroupIds } from "../services/store/room-group-keys";
 import pc from "picocolors";
 import {
@@ -14,7 +16,6 @@ import {
   getRoomById,
   getRooms,
   isGroupInRoom,
-  normalizeListName,
   removeContactsFromList,
   saveRoom,
   type ContactProvenanceGroup,
@@ -324,7 +325,7 @@ export function formatGroupLabel(group: {
       : "";
 
   const isRoot = group.isCommunityRoot ?? group.groupType === 1;
-  const isAnn = group.isAnnouncement ?? group.groupType === 3;
+  const isAnn = isAnnouncementGroupLike(group);
 
   if (isRoot) {
     return `${pc.magenta(pc.bold("[🏛️ Community]"))} ${group.subject}${countLabel}`;
@@ -417,7 +418,7 @@ export function printGroups(
     commItems.sort((a, b) => {
       const typeRank = (g: GroupSummary) => {
         if (g.isCommunityRoot ?? g.groupType === 1) return 1;
-        if (g.isAnnouncement ?? g.groupType === 3) return 2;
+        if (isAnnouncementGroupLike(g)) return 2;
         if (g.isSubgroup ?? (g.groupType === 2 || g.groupType === 6)) return 3;
         return 4;
       };
@@ -433,7 +434,7 @@ export function printGroups(
       const num = pc.dim(globalIndex.toString().padStart(3, " ") + ".");
       globalIndex++;
       const isRoot = item.isCommunityRoot ?? item.groupType === 1;
-      const isAnn = item.isAnnouncement ?? item.groupType === 3;
+      const isAnn = isAnnouncementGroupLike(item);
 
       if (isRoot) {
         const countLabel = ` ${pc.dim(`(${item.participantCount.toLocaleString()} members)`)}`;
@@ -720,7 +721,7 @@ export function printRoomsTable(rooms: Room[], groups?: GroupSummary[]): void {
   console.log("=".repeat(75));
 
   rooms.forEach((r, idx) => {
-    const listName = r.targetList ? normalizeListName(r.targetList) : r.id;
+    const listName = getRoomTargetListName(r);
     const count = getListContactCount(listName);
     const listInfo = `${pc.green(listName)} ${pc.yellow(`(${count.toLocaleString()} contacts)`)}`;
 
@@ -755,9 +756,7 @@ export function printRoomDetail(room: Room, groups?: GroupSummary[]): void {
   console.log("=".repeat(75));
   console.log(`${pc.bold("Room ID:")}           ${pc.yellow(room.id)}`);
 
-  const listName = room.targetList
-    ? normalizeListName(room.targetList)
-    : room.id;
+  const listName = getRoomTargetListName(room);
   const count = getListContactCount(listName);
   console.log(`${pc.bold("Target List:")}       ${pc.green(listName)}`);
   console.log(
@@ -838,7 +837,7 @@ export function printRoomGroups(room: Room, groups?: GroupSummary[]): void {
     commItems.sort((a, b) => {
       const typeRank = (g: typeof a) => {
         if (g.isCommunityRoot ?? g.groupType === 1) return 1;
-        if (g.isAnnouncement ?? g.groupType === 3) return 2;
+        if (isAnnouncementGroupLike(g)) return 2;
         if (g.isSubgroup ?? (g.groupType === 2 || g.groupType === 6)) return 3;
         return 4;
       };
@@ -854,7 +853,7 @@ export function printRoomGroups(room: Room, groups?: GroupSummary[]): void {
       const num = pc.dim(globalIndex.toString().padStart(3, " ") + ".");
       globalIndex++;
       const isRoot = item.isCommunityRoot ?? item.groupType === 1;
-      const isAnn = item.isAnnouncement ?? item.groupType === 3;
+      const isAnn = isAnnouncementGroupLike(item);
 
       if (isRoot) {
         const countLabel =
@@ -1701,7 +1700,7 @@ export async function removeGroupsFromRoomInteractive(
     if (a.communityName && b.communityName) {
       const typeRank = (g: typeof a) => {
         if (g.isCommunityRoot ?? g.groupType === 1) return 1;
-        if (g.isAnnouncement ?? g.groupType === 3) return 2;
+        if (isAnnouncementGroupLike(g)) return 2;
         if (g.isSubgroup ?? (g.groupType === 2 || g.groupType === 6)) return 3;
         return 4;
       };

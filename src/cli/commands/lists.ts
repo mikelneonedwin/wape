@@ -1,3 +1,4 @@
+import { getRoomTargetListName } from "../../services/store/rooms";
 import { getRoomGroupIds } from "../../services/store/room-group-keys";
 import type { Command } from "commander";
 import pc from "picocolors";
@@ -143,9 +144,7 @@ export async function handleReset(
         );
         continue;
       }
-      const listName = room.targetList
-        ? normalizeListName(room.targetList)
-        : room.id;
+      const listName = getRoomTargetListName(room);
       const groupRes = clearRoomGroups(room.id);
       const listRes = clearListContacts(listName);
       console.log(
@@ -176,9 +175,7 @@ export async function handleReset(
 
     const room = getRoomById(clean);
     if (room) {
-      const listName = room.targetList
-        ? normalizeListName(room.targetList)
-        : room.id;
+      const listName = getRoomTargetListName(room);
       const groupRes = clearRoomGroups(room.id);
       const listRes = clearListContacts(listName);
       console.log(

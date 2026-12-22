@@ -1,3 +1,4 @@
+import { getRoomTargetListName } from "../../services/store/rooms";
 import { getRoomGroupIds } from "../../services/store/room-group-keys";
 import type { Command } from "commander";
 import pc from "picocolors";
@@ -39,12 +40,11 @@ import {
   getRooms,
   getSavedContactPhones,
   isGroupContributionsBackfilled,
-  normalizeListName,
   renameRoomId,
   type GroupNoveltyCounts,
   type Room,
 } from "../../services/wape-store";
-import { loadDbAndGroups } from "../shared";
+import { printCliError, loadDbAndGroups } from "../shared";
 import { scanMultipleRooms, scanSingleRoom } from "../scan-flow";
 import { registerRoomCompareAndBundle } from "./rooms-compare";
 import { printPatchReport, readContactsFromPatchFiles } from "./target-ops";
@@ -114,11 +114,7 @@ export function registerRooms(program: Command): void {
 
         printRoomDetail(room, undefined);
       } catch (error) {
-        console.error(
-          pc.red(
-            `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        );
+        printCliError(error);
         process.exit(1);
       }
     });
@@ -167,11 +163,7 @@ export function registerRooms(program: Command): void {
 
         printRoomGroups(room, undefined);
       } catch (error) {
-        console.error(
-          pc.red(
-            `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        );
+        printCliError(error);
         process.exit(1);
       }
     });
@@ -500,11 +492,7 @@ export function registerRooms(program: Command): void {
             });
           }
         } catch (error) {
-          console.error(
-            pc.red(
-              `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-          );
+          printCliError(error);
           process.exit(1);
         }
       },
@@ -519,11 +507,7 @@ export function registerRooms(program: Command): void {
         const { groups } = await loadDbAndGroups();
         await createRoomInteractive(groups, id);
       } catch (error) {
-        console.error(
-          pc.red(
-            `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        );
+        printCliError(error);
         process.exit(1);
       }
     });
@@ -536,11 +520,7 @@ export function registerRooms(program: Command): void {
         const { groups } = await loadDbAndGroups();
         await addGroupsToRoomInteractive(groups, id);
       } catch (error) {
-        console.error(
-          pc.red(
-            `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        );
+        printCliError(error);
         process.exit(1);
       }
     });
@@ -554,11 +534,7 @@ export function registerRooms(program: Command): void {
         const { groups } = await loadDbAndGroups();
         await removeGroupsFromRoomInteractive(groups, id);
       } catch (error) {
-        console.error(
-          pc.red(
-            `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        );
+        printCliError(error);
         process.exit(1);
       }
     });
@@ -643,9 +619,7 @@ export function registerRooms(program: Command): void {
           continue;
         }
 
-        const listName = room.targetList
-          ? normalizeListName(room.targetList)
-          : room.id;
+        const listName = getRoomTargetListName(room);
         const groupRes = clearRoomGroups(room.id);
         const listRes = clearListContacts(listName);
 
@@ -671,9 +645,7 @@ export function registerRooms(program: Command): void {
         );
         process.exit(1);
       }
-      const listName = room.targetList
-        ? normalizeListName(room.targetList)
-        : room.id;
+      const listName = getRoomTargetListName(room);
       console.log(listName);
     });
 
@@ -694,9 +666,7 @@ export function registerRooms(program: Command): void {
           process.exit(1);
         }
 
-        const targetListName = room.targetList
-          ? normalizeListName(room.targetList)
-          : room.id;
+        const targetListName = getRoomTargetListName(room);
         const allNewContacts = readContactsFromPatchFiles(files);
 
         if (allNewContacts.size === 0) {
@@ -724,11 +694,7 @@ export function registerRooms(program: Command): void {
           totalCount: mergeResult.totalCount,
         });
       } catch (error) {
-        console.error(
-          pc.red(
-            `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        );
+        printCliError(error);
         process.exit(1);
       }
     });
@@ -750,9 +716,7 @@ export function registerRooms(program: Command): void {
           process.exit(1);
         }
 
-        const targetListName = room.targetList
-          ? normalizeListName(room.targetList)
-          : room.id;
+        const targetListName = getRoomTargetListName(room);
         const allRemoveContacts = readContactsFromPatchFiles(files);
 
         if (allRemoveContacts.size === 0) {
@@ -780,11 +744,7 @@ export function registerRooms(program: Command): void {
           totalCount: unmergeResult.totalCount,
         });
       } catch (error) {
-        console.error(
-          pc.red(
-            `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        );
+        printCliError(error);
         process.exit(1);
       }
     });

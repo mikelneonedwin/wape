@@ -28,6 +28,7 @@ import {
 } from "../../services/wape-store";
 import { handleChatExport, handleChatSearch } from "./chats";
 import {
+  printCliError,
   addChatFilterOptions,
   collectRepeatable,
   loadDb,
@@ -218,11 +219,7 @@ export function registerOneoff(program: Command): void {
             });
           }
         } catch (error) {
-          console.error(
-            pc.red(
-              `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-          );
+          printCliError(error);
           process.exit(1);
         }
       },
@@ -282,11 +279,7 @@ export function registerOneoff(program: Command): void {
           );
         }
       } catch (error) {
-        console.error(
-          pc.red(
-            `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-          ),
-        );
+        printCliError(error);
         process.exit(1);
       }
     });
@@ -473,11 +466,7 @@ export function registerOneoff(program: Command): void {
           }
           process.exit(0);
         } catch (error) {
-          console.error(
-            pc.red(
-              `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-          );
+          printCliError(error);
           process.exit(1);
         }
       },

@@ -1,3 +1,4 @@
+import { getRoomTargetListName } from "./store/rooms";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { normalizeNigerianPhoneNumber } from "./phone";
@@ -348,9 +349,7 @@ export function resolveTargetToList(target: string): {
 } {
   const room = getRoomById(target);
   if (room) {
-    const listName = room.targetList
-      ? normalizeListName(room.targetList)
-      : room.id;
+    const listName = getRoomTargetListName(room);
     return {
       label: `Room '${room.id}'`,
       filePath: listName,

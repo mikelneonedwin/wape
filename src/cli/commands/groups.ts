@@ -31,6 +31,7 @@ import {
   type CheckedBackupKind,
 } from "../../services/group-lookup";
 import {
+  printCliError,
   findKnownLabelForIdentity,
   joinNameParts,
   loadDbAndGroups,
@@ -71,11 +72,7 @@ export async function handleIgnore(
 
     await ignoreGroupsInteractive(groups);
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -94,11 +91,7 @@ export async function handleIgnored(options?: {
     }
     printIgnoredGroups(groups);
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -117,11 +110,7 @@ export async function handleUnignore(options?: {
     }
     await unignoreGroupsInteractive(groups);
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -262,11 +251,7 @@ async function handleGroupLookup(
       );
     }
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -369,11 +354,7 @@ async function handleCommunities(options?: {
       console.log();
     }
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -460,11 +441,7 @@ async function handleGroups(
 
     printGroups(displayGroups, { rank: options?.rank, roomId });
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }

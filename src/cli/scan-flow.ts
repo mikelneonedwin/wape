@@ -1,3 +1,4 @@
+import { getRoomTargetListName } from "../services/store/rooms";
 import { writeFileSync } from "node:fs";
 import pc from "picocolors";
 import { getDatabase } from "../db";
@@ -366,9 +367,7 @@ export async function scanMultipleRooms(
     for (const jid of activeJids) {
       allActiveJidSet.add(jid);
     }
-    const targetListName = room.targetList
-      ? normalizeListName(room.targetList)
-      : room.id;
+    const targetListName = getRoomTargetListName(room);
     roomItems.push({
       roomId: room.id,
       targetListName,
@@ -448,9 +447,7 @@ export async function scanMultipleRooms(
       addedCount: 0,
       totalCount: 0,
     };
-    const targetListName = room.targetList
-      ? normalizeListName(room.targetList)
-      : room.id;
+    const targetListName = getRoomTargetListName(room);
 
     printExportReport({
       targetListName,

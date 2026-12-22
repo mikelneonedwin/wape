@@ -15,6 +15,7 @@ import {
   saveLinks,
 } from "../../services/wape-store";
 import {
+  printCliError,
   addChatFilterOptions,
   loadDb,
   loadDbAndGroups,
@@ -208,11 +209,7 @@ async function handleExtractLinks(
       );
     }
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -272,11 +269,7 @@ export async function handleSavedLinks(
       );
     }
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }

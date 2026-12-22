@@ -1,10 +1,11 @@
+import { printCliError } from "../shared";
+import { getRoomTargetListName } from "../../services/store/rooms";
 import type { Command } from "commander";
 import pc from "picocolors";
 import {
   getAppConfig,
   getRoomById,
   getRooms,
-  normalizeListName,
   type Room,
 } from "../../services/wape-store";
 import { executeBundle, executeCompare } from "./compare";
@@ -63,7 +64,7 @@ function toRoomTargets(
   includeRoom: boolean,
 ): CompareTarget[] {
   return targetRooms.map((r) => {
-    const listName = r.targetList ? normalizeListName(r.targetList) : r.id;
+    const listName = getRoomTargetListName(r);
     return {
       label: `Room '${r.id}'`,
       filePath: listName,
@@ -105,11 +106,7 @@ export function registerRoomCompareAndBundle(roomCmd: Command): void {
             interactive: options?.interactive,
           });
         } catch (error) {
-          console.error(
-            pc.red(
-              `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-          );
+          printCliError(error);
           process.exit(1);
         }
       },
@@ -137,11 +134,7 @@ export function registerRoomCompareAndBundle(roomCmd: Command): void {
 
           await executeBundle(resolvedTargets, options);
         } catch (error) {
-          console.error(
-            pc.red(
-              `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-          );
+          printCliError(error);
           process.exit(1);
         }
       },

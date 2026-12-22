@@ -2,6 +2,7 @@
   "name": "wape",
   "module": "index.ts",
   "type": "module",
+  "private": true,
   "license": "MIT",
   "bin": {
     "wape": "./src/cli/index.ts"

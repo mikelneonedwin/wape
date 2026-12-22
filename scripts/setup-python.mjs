@@ -20,12 +20,12 @@ function getVenvBin(name, winExt = ".exe") {
 
 const wadecryptBin = getVenvBin("wadecrypt");
 const venvPythonBin = isWindows
-  ? (existsSync(resolve(venvDir, "Scripts", "python.exe"))
-      ? resolve(venvDir, "Scripts", "python.exe")
-      : resolve(venvDir, "Scripts", "python"))
-  : (existsSync(resolve(venvDir, "bin", "python3"))
-      ? resolve(venvDir, "bin", "python3")
-      : resolve(venvDir, "bin", "python"));
+  ? existsSync(resolve(venvDir, "Scripts", "python.exe"))
+    ? resolve(venvDir, "Scripts", "python.exe")
+    : resolve(venvDir, "Scripts", "python")
+  : existsSync(resolve(venvDir, "bin", "python3"))
+    ? resolve(venvDir, "bin", "python3")
+    : resolve(venvDir, "bin", "python");
 const venvPipBin = getVenvBin("pip");
 
 // 1. Skip if already set up
@@ -102,11 +102,9 @@ let pipAvailable = existsSync(venvPipBin);
 
 if (!pipAvailable) {
   // Check if python -m pip works in venv
-  const testPipModule = spawnSync(
-    venvPythonBin,
-    ["-m", "pip", "--version"],
-    { stdio: "ignore" },
-  );
+  const testPipModule = spawnSync(venvPythonBin, ["-m", "pip", "--version"], {
+    stdio: "ignore",
+  });
 
   if (testPipModule.status === 0) {
     pipAvailable = true;
@@ -114,7 +112,9 @@ if (!pipAvailable) {
 }
 
 if (!pipAvailable) {
-  console.log("📦 Pip was not found in .venv, attempting to bootstrap with ensurepip...");
+  console.log(
+    "📦 Pip was not found in .venv, attempting to bootstrap with ensurepip...",
+  );
   const ensureResult = spawnSync(
     venvPythonBin,
     ["-m", "ensurepip", "--upgrade"],
@@ -152,7 +152,10 @@ if (!pipAvailable) {
       }
     }
   } catch (err) {
-    console.warn("⚠️  Could not download get-pip.py automatically:", err.message);
+    console.warn(
+      "⚠️  Could not download get-pip.py automatically:",
+      err.message,
+    );
   }
 }
 

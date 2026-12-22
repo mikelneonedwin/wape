@@ -1,3 +1,4 @@
+import { printCliError } from "../shared";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Command } from "commander";
@@ -124,11 +125,7 @@ export function handleStats(targets?: string[]) {
     );
     console.log("=".repeat(65) + "\n");
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -312,11 +309,7 @@ export function handlePatch(
       totalCount: mergeResult.totalCount,
     });
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -371,11 +364,7 @@ export function handleUnpatch(
       totalCount: unmergeResult.totalCount,
     });
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -397,11 +386,7 @@ export function handlePrint(target: string) {
       console.log(formatPhoneNumber(contact));
     }
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -421,11 +406,7 @@ export function handleMove(from: string, to: string) {
       ),
     );
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }

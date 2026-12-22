@@ -328,6 +328,29 @@ function upsertGroupsByJid(
 }
 
 /**
+ * Normalizes every scanned group's phones into staged rows keyed by the
+ * caller's group key (its JID, or its WhatsApp row id), plus the
+ * deduplicated phone set for contact insertion.
+ */
+function stagePhoneRows<G extends { phones: string[] }, K>(
+  groups: G[],
+  keyOf: (group: G) => K,
+): { rows: { key: K; phone: string }[]; uniquePhones: Set<string> } {
+  const rows: { key: K; phone: string }[] = [];
+  const uniquePhones = new Set<string>();
+  for (const group of groups) {
+    for (const rawPhone of group.phones) {
+      const normalized = normalizeNigerianPhoneNumber(rawPhone);
+      if (normalized) {
+        rows.push({ key: keyOf(group), phone: normalized });
+        uniquePhones.add(normalized);
+      }
+    }
+  }
+  return { rows, uniquePhones };
+}
+
+/**
  * Stages contact-group link rows from phone and group lookups, skipping
  * pairs whose contact or group did not resolve.
  */
@@ -371,18 +394,10 @@ export function recordScanProvenance(options: {
     // Rows are staged in JS and written with batched inserts (see
     // syncRoomsBatchToStore for the same pattern).
     const groupIdByJid = upsertGroupsByJid(db, sourceId, options.groups, now);
-    const provRows: { key: string; phone: string }[] = [];
-    const uniquePhones = new Set<string>();
-
-    for (const group of options.groups) {
-      for (const rawPhone of group.phones) {
-        const normalized = normalizeNigerianPhoneNumber(rawPhone);
-        if (normalized) {
-          provRows.push({ key: group.jid, phone: normalized });
-          uniquePhones.add(normalized);
-        }
-      }
-    }
+    const { rows: provRows, uniquePhones } = stagePhoneRows(
+      options.groups,
+      (group) => group.jid,
+    );
 
     const newlyInsertedPhones = insertMissingContacts(db, uniquePhones, now);
     const contactIdByPhone = getContactIdsByPhone(db, uniquePhones);
@@ -438,17 +453,10 @@ export function syncRoomsBatchToStore(options: {
     // JS; all joins below stage integer-id rows in JS and write them with
     // batched multi-row inserts, instead of materializing temp tables and
     // re-joining them on phone strings in SQL.
-    const contactRows: { key: number; phone: string }[] = [];
-    const uniquePhones = new Set<string>();
-    for (const g of options.provenanceGroups) {
-      for (const rawPhone of g.phones) {
-        const normalized = normalizeNigerianPhoneNumber(rawPhone);
-        if (normalized) {
-          contactRows.push({ key: g.jidRowId, phone: normalized });
-          uniquePhones.add(normalized);
-        }
-      }
-    }
+    const { rows: contactRows, uniquePhones } = stagePhoneRows(
+      options.provenanceGroups,
+      (group) => group.jidRowId,
+    );
 
     // 2. Insert all newly discovered Nigerian contacts directly from the
     // deduplicated set, then resolve phone -> contact_id once in JS.

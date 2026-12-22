@@ -16,7 +16,12 @@ import { formatGroupLabel } from "../room-manager";
 import { select } from "../prompt";
 import { getRoomById } from "../../services/wape-store";
 import { handleSavedLinks } from "./links";
-import { addChatFilterOptions, collectRepeatable, loadDb } from "../shared";
+import {
+  printCliError,
+  addChatFilterOptions,
+  collectRepeatable,
+  loadDb,
+} from "../shared";
 
 interface ChatExportCommandOptions extends ExportFilterOptions {
   room?: string;
@@ -78,11 +83,7 @@ export async function handleChatSearch(
 
     console.log("=".repeat(70) + "\n");
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }
@@ -333,11 +334,7 @@ export async function handleChatExport(
       console.log(text);
     }
   } catch (error) {
-    console.error(
-      pc.red(
-        `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-      ),
-    );
+    printCliError(error);
     process.exit(1);
   }
 }

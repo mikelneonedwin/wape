@@ -1,3 +1,4 @@
+import { getRoomTargetListName } from "../services/store/rooms";
 import type { Command } from "commander";
 import pc from "picocolors";
 import { getDatabase } from "../db";
@@ -13,7 +14,6 @@ import {
   findKnownOneoffLabel,
   getAppConfig,
   getRooms,
-  normalizeListName,
   type Room,
 } from "../services/wape-store";
 
@@ -21,6 +21,15 @@ export const collectRepeatable = (
   value: string,
   previous: string[] = [],
 ): string[] => [...previous, value];
+
+/** Prints a caught command failure in the standard CLI error format. */
+export function printCliError(error: unknown): void {
+  console.error(
+    pc.red(
+      `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
+    ),
+  );
+}
 
 /**
  * Joins a variadic name argument (every word typed after the command) into
@@ -151,34 +160,31 @@ export function addChatFilterOptions(
   command: Command,
   variant: "messageExport" | "messageSearch" | "savedLinks",
 ): Command {
-  if (variant === "savedLinks") {
-    command
-      .option(
-        "--since <duration>",
-        "Filter links saved since duration (e.g. 30m, 3d, 1w, 2h)",
-      )
-      .option(
-        "--from <dates...>",
-        "Filter links saved starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
-      )
-      .option("--to <date>", "Filter links saved up to date (YYYY-MM-DD)")
-      .option("--last-month", "Filter links saved during last month");
-    return command;
-  }
-
+  const savedLinks = variant === "savedLinks";
   command
     .option(
       "--since <duration>",
-      "Filter messages since duration (e.g. 30m, 3d, 1w, 2h)",
+      savedLinks
+        ? "Filter links saved since duration (e.g. 30m, 3d, 1w, 2h)"
+        : "Filter messages since duration (e.g. 30m, 3d, 1w, 2h)",
     )
     .option(
       "--from <dates...>",
-      "Filter messages starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
+      savedLinks
+        ? "Filter links saved starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30"
+        : "Filter messages starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
     )
-    .option("--to <date>", "Filter messages up to date (YYYY-MM-DD)")
+    .option(
+      "--to <date>",
+      savedLinks
+        ? "Filter links saved up to date (YYYY-MM-DD)"
+        : "Filter messages up to date (YYYY-MM-DD)",
+    )
     .option(
       "--last-month",
-      "Filter messages to only those sent during last month",
+      savedLinks
+        ? "Filter links saved during last month"
+        : "Filter messages to only those sent during last month",
     );
 
   if (variant === "messageExport") {
@@ -222,7 +228,7 @@ export function resolveDefaultCompareTargets(
     const allRooms = getRooms();
     if (allRooms.length >= 2) {
       return allRooms.map((r) => {
-        const listName = r.targetList ? normalizeListName(r.targetList) : r.id;
+        const listName = getRoomTargetListName(r);
         return {
           label: `Room '${r.id}'`,
           filePath: listName,

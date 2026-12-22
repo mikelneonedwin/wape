@@ -25,6 +25,7 @@ import {
   type Room,
 } from "../../services/wape-store";
 import {
+  printCliError,
   resolveDefaultCompareTargets,
   resolveExplicitCompareTargets,
   resolveOneoffBackupLabel,
@@ -416,11 +417,7 @@ export function registerCompare(program: Command): void {
             interactive: options?.interactive,
           });
         } catch (error) {
-          console.error(
-            pc.red(
-              `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-          );
+          printCliError(error);
           process.exit(1);
         }
       },
@@ -468,11 +465,7 @@ export function registerCompare(program: Command): void {
 
           await executeBundle(resolvedTargets, options);
         } catch (error) {
-          console.error(
-            pc.red(
-              `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-          );
+          printCliError(error);
           process.exit(1);
         }
       },

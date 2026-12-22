@@ -10,7 +10,11 @@ import {
   normalizeListName,
   type Room,
 } from "../../services/wape-store";
-import { loadDbAndGroups, resolveOneoffBackupLabel } from "../shared";
+import {
+  printCliError,
+  loadDbAndGroups,
+  resolveOneoffBackupLabel,
+} from "../shared";
 import { executeGroupExport, scanSingleRoom } from "../scan-flow";
 
 export function registerScan(program: Command): void {
@@ -207,11 +211,7 @@ export function registerScan(program: Command): void {
             });
           }
         } catch (error) {
-          console.error(
-            pc.red(
-              `\n❌ Error: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-          );
+          printCliError(error);
           process.exit(1);
         }
       },

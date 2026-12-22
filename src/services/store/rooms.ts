@@ -36,6 +36,14 @@ export function invalidateRoomsCache(): void {
   cachedRoomsDbPath = null;
 }
 
+/**
+ * The list a room's contacts live in: its configured target list when it
+ * has one, otherwise a list named after the room itself.
+ */
+export function getRoomTargetListName(room: Room): string {
+  return room.targetList ? normalizeListName(room.targetList) : room.id;
+}
+
 export function getRooms(): Room[] {
   const dbPath = getWapeDbFile();
   if (!cachedRoomsRows || cachedRoomsDbPath !== dbPath) {
