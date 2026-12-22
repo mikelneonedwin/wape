@@ -134,6 +134,138 @@ export function handleStats(targets?: string[]) {
 }
 
 /**
+ * Resolves the target and source files for patch and unpatch: the global
+ * main or lock list with --main or --lock, otherwise the first argument
+ * is the target and the rest are files. The two actions differ only in
+ * their wording, passed in here.
+ */
+function resolvePatchTarget(
+  args: string[],
+  opts: { main?: boolean; lock?: boolean },
+  action: "patch" | "unpatch",
+): { targetLabel: string; targetListPath: string; fileArgs: string[] } {
+  if (opts.main && opts.lock) {
+    console.error(
+      pc.red(
+        "\n❌ Error: Cannot specify both --main and --lock simultaneously.\n",
+      ),
+    );
+    process.exit(1);
+  }
+
+  if (opts.main) {
+    return {
+      targetLabel: "Global Main List",
+      targetListPath: "main",
+      fileArgs: args,
+    };
+  }
+  if (opts.lock) {
+    return {
+      targetLabel: "Global Lock List",
+      targetListPath: "lock",
+      fileArgs: args,
+    };
+  }
+
+  if (args.length < 2) {
+    console.error(
+      pc.red(
+        action === "patch"
+          ? "\n❌ Error: Please specify a target list/room and at least one source file.\n" +
+              "   Usage: wape lists import <target> <file1.txt> [file2.txt...]\n" +
+              "          wape patch <target> <file1.txt> [file2.txt...]\n"
+          : "\n❌ Error: Please specify a target list/room and at least one source file to unpatch.\n" +
+              "   Usage: wape lists remove <target> <file1.vcf> [file2.vcf...]\n" +
+              "          wape unpatch <target> <file1.vcf> [file2.vcf...]\n",
+      ),
+    );
+    process.exit(1);
+  }
+  const [targetArg, ...restFiles] = args;
+  if (!targetArg) {
+    console.error(
+      pc.red("\n❌ Error: Please specify a target list or room.\n"),
+    );
+    process.exit(1);
+  }
+  const resolved = resolveTargetToList(targetArg);
+  return {
+    targetLabel: resolved.label,
+    targetListPath: resolved.filePath,
+    fileArgs: restFiles,
+  };
+}
+
+/**
+ * Reads every contact number from the given files, exiting with the
+ * not-found error for the first missing file.
+ */
+export function readContactsFromPatchFiles(fileArgs: string[]): Set<string> {
+  const contacts = new Set<string>();
+  for (const f of fileArgs) {
+    const resolvedPath = resolve(f);
+    if (!existsSync(resolvedPath)) {
+      console.error(
+        pc.red(`\n❌ Error: File '${f}' not found at ${resolvedPath}\n`),
+      );
+      process.exit(1);
+    }
+    for (const c of readContactsFromFile(resolvedPath)) contacts.add(c);
+  }
+  return contacts;
+}
+
+/**
+ * Prints the patch or unpatch report: what changed in the target list
+ * and its new total. Room patching reports the room total instead of
+ * the list total, passed in as totalLabel.
+ */
+export function printPatchReport(report: {
+  kind: "patch" | "unpatch";
+  targetLabel: string;
+  targetListPath: string;
+  sourceFiles: string[];
+  uniqueExtractsCount: number;
+  changedCount: number;
+  totalLabel: string;
+  totalCount: number;
+}): void {
+  const isPatch = report.kind === "patch";
+  console.log(
+    isPatch
+      ? pc.green("\n" + "=".repeat(58))
+      : pc.yellow("\n" + "=".repeat(58)),
+  );
+  console.log(
+    pc.bold(
+      isPatch
+        ? pc.green(`        PATCH REPORT: ${report.targetLabel}`)
+        : pc.yellow(`       UNPATCH REPORT: ${report.targetLabel}`),
+    ),
+  );
+  console.log("=".repeat(58));
+  console.log(
+    `${pc.bold("Target List:")}             ${pc.cyan(report.targetListPath)}`,
+  );
+  console.log(
+    `${pc.bold("Source File(s):")}          ${report.sourceFiles.join(", ")}`,
+  );
+  console.log(
+    `${pc.bold("Valid Extracts Found:")}    ${pc.yellow(report.uniqueExtractsCount.toLocaleString())}`,
+  );
+  console.log(
+    isPatch
+      ? `${pc.bold("New Contacts Added:")}      ${pc.green("+" + report.changedCount.toLocaleString())}`
+      : `${pc.bold("Contacts Removed:")}        ${pc.red("-" + report.changedCount.toLocaleString())}`,
+  );
+  console.log(
+    `${pc.bold(report.totalLabel)}  ${pc.magenta(report.totalCount.toLocaleString())}`,
+  );
+  console.log("=".repeat(58) + "\n");
+}
+
+/**
  * Patch / Import Handler
  */
 export function handlePatch(
@@ -141,50 +273,11 @@ export function handlePatch(
   opts: { main?: boolean; lock?: boolean } = {},
 ) {
   try {
-    let targetLabel = "";
-    let targetListPath = "";
-    let fileArgs: string[] = [];
-
-    if (opts.main && opts.lock) {
-      console.error(
-        pc.red(
-          "\n❌ Error: Cannot specify both --main and --lock simultaneously.\n",
-        ),
-      );
-      process.exit(1);
-    }
-
-    if (opts.main) {
-      targetLabel = "Global Main List";
-      targetListPath = "main";
-      fileArgs = args;
-    } else if (opts.lock) {
-      targetLabel = "Global Lock List";
-      targetListPath = "lock";
-      fileArgs = args;
-    } else {
-      if (args.length < 2) {
-        console.error(
-          pc.red(
-            "\n❌ Error: Please specify a target list/room and at least one source file.\n" +
-              "   Usage: wape lists import <target> <file1.txt> [file2.txt...]\n" +
-              "          wape patch <target> <file1.txt> [file2.txt...]\n",
-          ),
-        );
-        process.exit(1);
-      }
-      const [targetArg, ...restFiles] = args;
-      if (!targetArg) {
-        console.error(
-          pc.red("\n❌ Error: Please specify a target list or room.\n"),
-        );
-        process.exit(1);
-      }
-      const resolved = resolveTargetToList(targetArg);
-      targetLabel = resolved.label;
-      targetListPath = resolved.filePath;
-      fileArgs = restFiles;
-    }
+    const { targetLabel, targetListPath, fileArgs } = resolvePatchTarget(
+      args,
+      opts,
+      "patch",
+    );
 
     if (fileArgs.length === 0) {
       console.error(
@@ -195,19 +288,7 @@ export function handlePatch(
       process.exit(1);
     }
 
-    const allNewContacts = new Set<string>();
-
-    for (const f of fileArgs) {
-      const resolvedPath = resolve(f);
-      if (!existsSync(resolvedPath)) {
-        console.error(
-          pc.red(`\n❌ Error: File '${f}' not found at ${resolvedPath}\n`),
-        );
-        process.exit(1);
-      }
-      const contacts = readContactsFromFile(resolvedPath);
-      for (const c of contacts) allNewContacts.add(c);
-    }
+    const allNewContacts = readContactsFromPatchFiles(fileArgs);
 
     if (allNewContacts.size === 0) {
       console.log(
@@ -220,25 +301,16 @@ export function handlePatch(
 
     const mergeResult = mergeContactsIntoFile(targetListPath, allNewContacts);
 
-    console.log(pc.green("\n" + "=".repeat(58)));
-    console.log(pc.bold(pc.green(`        PATCH REPORT: ${targetLabel}`)));
-    console.log("=".repeat(58));
-    console.log(
-      `${pc.bold("Target List:")}             ${pc.cyan(targetListPath)}`,
-    );
-    console.log(
-      `${pc.bold("Source File(s):")}          ${fileArgs.join(", ")}`,
-    );
-    console.log(
-      `${pc.bold("Valid Extracts Found:")}    ${pc.yellow(mergeResult.uniqueExtractsCount.toLocaleString())}`,
-    );
-    console.log(
-      `${pc.bold("New Contacts Added:")}      ${pc.green("+" + mergeResult.addedCount.toLocaleString())}`,
-    );
-    console.log(
-      `${pc.bold("Total Contacts in List:")}  ${pc.magenta(mergeResult.totalCount.toLocaleString())}`,
-    );
-    console.log("=".repeat(58) + "\n");
+    printPatchReport({
+      kind: "patch",
+      targetLabel,
+      targetListPath,
+      sourceFiles: fileArgs,
+      uniqueExtractsCount: mergeResult.uniqueExtractsCount,
+      changedCount: mergeResult.addedCount,
+      totalLabel: "Total Contacts in List:",
+      totalCount: mergeResult.totalCount,
+    });
   } catch (error) {
     console.error(
       pc.red(
@@ -257,50 +329,11 @@ export function handleUnpatch(
   opts: { main?: boolean; lock?: boolean } = {},
 ) {
   try {
-    let targetLabel = "";
-    let targetListPath = "";
-    let fileArgs: string[] = [];
-
-    if (opts.main && opts.lock) {
-      console.error(
-        pc.red(
-          "\n❌ Error: Cannot specify both --main and --lock simultaneously.\n",
-        ),
-      );
-      process.exit(1);
-    }
-
-    if (opts.main) {
-      targetLabel = "Global Main List";
-      targetListPath = "main";
-      fileArgs = args;
-    } else if (opts.lock) {
-      targetLabel = "Global Lock List";
-      targetListPath = "lock";
-      fileArgs = args;
-    } else {
-      if (args.length < 2) {
-        console.error(
-          pc.red(
-            "\n❌ Error: Please specify a target list/room and at least one source file to unpatch.\n" +
-              "   Usage: wape lists remove <target> <file1.vcf> [file2.vcf...]\n" +
-              "          wape unpatch <target> <file1.vcf> [file2.vcf...]\n",
-          ),
-        );
-        process.exit(1);
-      }
-      const [targetArg, ...restFiles] = args;
-      if (!targetArg) {
-        console.error(
-          pc.red("\n❌ Error: Please specify a target list or room.\n"),
-        );
-        process.exit(1);
-      }
-      const resolved = resolveTargetToList(targetArg);
-      targetLabel = resolved.label;
-      targetListPath = resolved.filePath;
-      fileArgs = restFiles;
-    }
+    const { targetLabel, targetListPath, fileArgs } = resolvePatchTarget(
+      args,
+      opts,
+      "unpatch",
+    );
 
     if (fileArgs.length === 0) {
       console.error(
@@ -311,19 +344,7 @@ export function handleUnpatch(
       process.exit(1);
     }
 
-    const allRemoveContacts = new Set<string>();
-
-    for (const f of fileArgs) {
-      const resolvedPath = resolve(f);
-      if (!existsSync(resolvedPath)) {
-        console.error(
-          pc.red(`\n❌ Error: File '${f}' not found at ${resolvedPath}\n`),
-        );
-        process.exit(1);
-      }
-      const contacts = readContactsFromFile(resolvedPath);
-      for (const c of contacts) allRemoveContacts.add(c);
-    }
+    const allRemoveContacts = readContactsFromPatchFiles(fileArgs);
 
     if (allRemoveContacts.size === 0) {
       console.log(
@@ -339,25 +360,16 @@ export function handleUnpatch(
       allRemoveContacts,
     );
 
-    console.log(pc.yellow("\n" + "=".repeat(58)));
-    console.log(pc.bold(pc.yellow(`       UNPATCH REPORT: ${targetLabel}`)));
-    console.log("=".repeat(58));
-    console.log(
-      `${pc.bold("Target List:")}             ${pc.cyan(targetListPath)}`,
-    );
-    console.log(
-      `${pc.bold("Source File(s):")}          ${fileArgs.join(", ")}`,
-    );
-    console.log(
-      `${pc.bold("Valid Extracts Found:")}    ${pc.yellow(unmergeResult.uniqueExtractsCount.toLocaleString())}`,
-    );
-    console.log(
-      `${pc.bold("Contacts Removed:")}        ${pc.red("-" + unmergeResult.removedCount.toLocaleString())}`,
-    );
-    console.log(
-      `${pc.bold("Total Contacts in List:")}  ${pc.magenta(unmergeResult.totalCount.toLocaleString())}`,
-    );
-    console.log("=".repeat(58) + "\n");
+    printPatchReport({
+      kind: "unpatch",
+      targetLabel,
+      targetListPath,
+      sourceFiles: fileArgs,
+      uniqueExtractsCount: unmergeResult.uniqueExtractsCount,
+      changedCount: unmergeResult.removedCount,
+      totalLabel: "Total Contacts in List:",
+      totalCount: unmergeResult.totalCount,
+    });
   } catch (error) {
     console.error(
       pc.red(

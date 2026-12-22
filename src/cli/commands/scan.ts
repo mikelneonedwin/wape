@@ -1,3 +1,4 @@
+import { getRoomGroupIds } from "../../services/store/room-group-keys";
 import type { Command } from "commander";
 import pc from "picocolors";
 import { formatGroupLabel } from "../room-manager";
@@ -128,7 +129,7 @@ export function registerScan(program: Command): void {
               const pickedRoomId = await select<string>({
                 message: "Select room to scan:",
                 choices: rooms.map((r) => {
-                  const count = (r.groupIds ?? r.groupJidRowIds ?? []).length;
+                  const count = getRoomGroupIds(r).length;
                   return {
                     name: `${r.id} ${pc.dim(`(${count} groups)`)}`,
                     value: r.id,

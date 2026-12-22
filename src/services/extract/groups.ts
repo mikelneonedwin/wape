@@ -1,3 +1,4 @@
+import { getRoomGroupIds } from "../store/room-group-keys";
 import type { AppDatabase } from "../../db";
 import type { Room } from "../store/config";
 import { saveRoom } from "../store/rooms";
@@ -310,7 +311,7 @@ export function resolveRoomGroups(
   room: Room,
   groups?: GroupSummary[],
 ): ResolvedRoomResult {
-  const ids: (string | number)[] = room.groupIds ?? room.groupJidRowIds ?? [];
+  const ids: (string | number)[] = getRoomGroupIds(room);
   const names = room.groupNames ?? [];
 
   if (!groups || groups.length === 0) {

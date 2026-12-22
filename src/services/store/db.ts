@@ -1,3 +1,4 @@
+import { getRoomGroupIds } from "./room-group-keys";
 import { Database } from "bun:sqlite";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -425,7 +426,7 @@ function migrateLegacyDataToSqlite(db: Database): void {
             ],
           );
           db.run(`DELETE FROM room_groups WHERE room_id = ?`, [roomId]);
-          const ids: (string | number)[] = r.groupIds ?? r.groupJidRowIds ?? [];
+          const ids: (string | number)[] = getRoomGroupIds(r);
           const names: string[] = r.groupNames ?? [];
           for (let i = 0; i < ids.length; i++) {
             const rawId = ids[i];

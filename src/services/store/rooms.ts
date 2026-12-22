@@ -1,7 +1,7 @@
 import { existsSync, renameSync } from "node:fs";
 import type { Room } from "./config";
 import { getWapeDb, getWapeDbFile, normalizeListName } from "./db";
-import { roomGroupIdKeys } from "./room-group-keys";
+import { roomGroupIdKeys, getRoomGroupIds } from "./room-group-keys";
 import { resolveListFilePath } from "./lists";
 
 /**
@@ -104,7 +104,7 @@ const roomKeySetCache = new WeakMap<
 >();
 
 function roomKeySet(room: Room): Set<string> {
-  const ids = room.groupIds ?? room.groupJidRowIds ?? [];
+  const ids = getRoomGroupIds(room);
   const fingerprint = ids.join("\u0001");
   const cached = roomKeySetCache.get(room);
   if (cached && cached.fingerprint === fingerprint) {
@@ -128,7 +128,7 @@ export function saveRoom(room: Room): void {
   const db = getWapeDb();
   const roomId = room.id.trim().toLowerCase();
   const now = Date.now();
-  const ids = room.groupIds ?? room.groupJidRowIds ?? [];
+  const ids = getRoomGroupIds(room);
   const names = room.groupNames ?? [];
 
   db.transaction(() => {

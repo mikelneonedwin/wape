@@ -9,13 +9,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
-      - run: bun install --frozen-lockfile
+          bun-version: "1.4.5"
+      - run: bun install --frozen-lockfile --ignore-scripts
       - run: bunx tsc --noEmit
-      - run: bunx eslint src/ index.ts
+      - run: bunx eslint .
       - run: bun test

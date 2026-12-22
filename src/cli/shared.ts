@@ -235,3 +235,20 @@ export function resolveDefaultCompareTargets(
     { label: "Lock List", filePath: "lock" },
   ];
 }
+
+/**
+ * Resolves targets the user named explicitly: at least two are required,
+ * and each is resolved the same way as a default compare room.
+ */
+export function resolveExplicitCompareTargets(
+  targets: string[],
+  verb: "compare" | "bundle",
+): CompareTarget[] {
+  if (targets.length === 1) {
+    console.error(
+      pc.red(`\n❌ Error: Please provide at least two targets to ${verb}.\n`),
+    );
+    process.exit(1);
+  }
+  return targets.map((t) => resolveTargetToList(t));
+}

@@ -1,3 +1,4 @@
+import { getRoomGroupIds } from "../services/store/room-group-keys";
 import pc from "picocolors";
 import {
   MINIMUM_OBSERVATION_DAYS,
@@ -1546,7 +1547,7 @@ export async function addGroupsToRoomInteractive(
     roomId = await select<string>({
       message: "Select room to add groups to:",
       choices: rooms.map((r) => {
-        const ids = r.groupIds ?? r.groupJidRowIds ?? [];
+        const ids = getRoomGroupIds(r);
         return {
           name: `${r.id} ${pc.dim(`(${ids.length} groups)`)}`,
           value: r.id,
@@ -1612,7 +1613,7 @@ export async function addGroupsToRoomInteractive(
     selectedGroupJidStrings.includes(g.jidString),
   );
 
-  const currentIds = room.groupIds ?? room.groupJidRowIds ?? [];
+  const currentIds = getRoomGroupIds(room);
   room.groupIds = [...currentIds, ...selectedGroupJidStrings];
   room.groupJidRowIds = room.groupIds;
   room.groupNames = [
@@ -1661,7 +1662,7 @@ export async function removeGroupsFromRoomInteractive(
     roomId = await select<string>({
       message: "Select room to remove groups from:",
       choices: rooms.map((r) => {
-        const ids = r.groupIds ?? r.groupJidRowIds ?? [];
+        const ids = getRoomGroupIds(r);
         return {
           name: `${r.id} ${pc.dim(`(${ids.length} groups)`)}`,
           value: r.id,

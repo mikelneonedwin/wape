@@ -5,7 +5,7 @@ import type {
   ContactProvenanceSource,
 } from "./config";
 import { getWapeDb } from "./db";
-import { roomGroupIdKeys } from "./room-group-keys";
+import { roomGroupIdKeys, getRoomGroupIds } from "./room-group-keys";
 import { getRooms } from "./rooms";
 
 /**
@@ -505,7 +505,7 @@ export function getContactProvenance(phone: string): ContactProvenance | null {
   const allRooms = getRooms();
   const roomIdsByGroupKey = new Map<string, Set<string>>();
   for (const room of allRooms) {
-    for (const rawId of room.groupIds ?? room.groupJidRowIds ?? []) {
+    for (const rawId of getRoomGroupIds(room)) {
       for (const key of roomGroupIdKeys(rawId)) {
         let roomIds = roomIdsByGroupKey.get(key);
         if (!roomIds) {

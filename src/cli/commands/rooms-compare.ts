@@ -8,6 +8,7 @@ import {
   type Room,
 } from "../../services/wape-store";
 import { executeBundle, executeCompare } from "./compare";
+import type { CompareTarget } from "../shared";
 
 function resolveRoomTargets(
   roomIds: string[] | undefined,
@@ -57,6 +58,20 @@ function resolveRoomTargets(
   return targetRooms;
 }
 
+function toRoomTargets(
+  targetRooms: Room[],
+  includeRoom: boolean,
+): CompareTarget[] {
+  return targetRooms.map((r) => {
+    const listName = r.targetList ? normalizeListName(r.targetList) : r.id;
+    return {
+      label: `Room '${r.id}'`,
+      filePath: listName,
+      ...(includeRoom ? { room: r } : {}),
+    };
+  });
+}
+
 export function registerRoomCompareAndBundle(roomCmd: Command): void {
   roomCmd
     .command("compare [rooms...]", { hidden: true })
@@ -80,16 +95,7 @@ export function registerRoomCompareAndBundle(roomCmd: Command): void {
         try {
           const targetRooms = resolveRoomTargets(roomIds, "compare");
 
-          const resolvedTargets = targetRooms.map((r) => {
-            const listName = r.targetList
-              ? normalizeListName(r.targetList)
-              : r.id;
-            return {
-              label: `Room '${r.id}'`,
-              filePath: listName,
-              room: r,
-            };
-          });
+          const resolvedTargets = toRoomTargets(targetRooms, true);
 
           await executeCompare({
             targets: resolvedTargets,
@@ -127,15 +133,7 @@ export function registerRoomCompareAndBundle(roomCmd: Command): void {
         try {
           const targetRooms = resolveRoomTargets(roomIds, "bundle");
 
-          const resolvedTargets = targetRooms.map((r) => {
-            const listName = r.targetList
-              ? normalizeListName(r.targetList)
-              : r.id;
-            return {
-              label: `Room '${r.id}'`,
-              filePath: listName,
-            };
-          });
+          const resolvedTargets = toRoomTargets(targetRooms, false);
 
           await executeBundle(resolvedTargets, options);
         } catch (error) {

@@ -173,12 +173,16 @@ export interface AnnouncementGroupLike {
   groupType?: number;
 }
 
+export function isAnnouncementGroupLike(item: AnnouncementGroupLike): boolean {
+  return item.isAnnouncement ?? item.groupType === 3;
+}
+
 export function buildAnnouncementByCommunity<T extends AnnouncementGroupLike>(
   items: Iterable<T>,
 ): Map<string, T> {
   const byCommunity = new Map<string, T>();
   for (const item of items) {
-    const isAnnouncement = item.isAnnouncement ?? item.groupType === 3;
+    const isAnnouncement = isAnnouncementGroupLike(item);
     if (!isAnnouncement || !item.communityName) continue;
     const existing = byCommunity.get(item.communityName);
     if (

@@ -4,11 +4,9 @@ import { copyToClipboard } from "../../services/clipboard";
 import {
   extractWhatsAppGroupLinks,
   extractWhatsAppGroupLinksWithSources,
+  type GroupSummary,
 } from "../../services/extractor";
-import {
-  getComparisonDiff,
-  resolveTargetToList,
-} from "../../services/file-manager";
+import { getComparisonDiff } from "../../services/file-manager";
 import { formatPhoneNumber } from "../../services/phone";
 import {
   formatExtractedLinkGroups,
@@ -35,6 +33,7 @@ import {
   loadDb,
   loadDbAndGroups,
   resolveDefaultCompareTargets,
+  resolveExplicitCompareTargets,
   resolveOneoffBackupLabel,
   toSaveLinkSources,
 } from "../shared";
@@ -43,6 +42,55 @@ import {
   handleOneoffGroupSearch,
   scanSingleRoom,
 } from "../scan-flow";
+
+function addChatExportOptions(command: Command): void {
+  command
+    .option(
+      "--target <target>",
+      "Chat target to include in a transcript export (repeatable)",
+      collectRepeatable,
+      [] as string[],
+    )
+    .option(
+      "--label <label>",
+      "Label for the matching --target in transcript mode (repeatable)",
+      collectRepeatable,
+      [] as string[],
+    );
+}
+
+function addChatSearchOptions(command: Command): void {
+  command
+    .option(
+      "-l, --limit <number>",
+      "Limit the number of search results returned",
+    )
+    .option(
+      "-c, --count",
+      "Print the total count of matching messages rather than printing the results",
+    );
+}
+
+async function selectOneoffGroups(groups: GroupSummary[]): Promise<{
+  targetJids: number[];
+  selectedGroups: GroupSummary[];
+  selectedLabels: string[];
+}> {
+  const targetJids = await searchCheckbox({
+    message:
+      "Select group chats (Type to filter, Space to check, Enter to submit):",
+    pageSize: 16,
+    required: true,
+    choices: groups.map((g) => ({
+      name: formatGroupLabel(g),
+      value: g.jidRowId,
+      category: g.communityName ?? "Standalone Groups",
+    })),
+  });
+  const selectedGroups = groups.filter((g) => targetJids.includes(g.jidRowId));
+  const selectedLabels = selectedGroups.map((g) => formatGroupLabel(g));
+  return { targetJids, selectedGroups, selectedLabels };
+}
 
 export function registerOneoff(program: Command): void {
   /**
@@ -156,24 +204,8 @@ export function registerOneoff(program: Command): void {
               stdout: options?.stdout,
             });
           } else {
-            const targetJids = await searchCheckbox({
-              message:
-                "Select group chats (Type to filter, Space to check, Enter to submit):",
-              pageSize: 16,
-              required: true,
-              choices: groups.map((g) => ({
-                name: formatGroupLabel(g),
-                value: g.jidRowId,
-                category: g.communityName ?? "Standalone Groups",
-              })),
-            });
-
-            const selectedGroups = groups.filter((g) =>
-              targetJids.includes(g.jidRowId),
-            );
-            const selectedLabels = selectedGroups.map((g) =>
-              formatGroupLabel(g),
-            );
+            const { targetJids, selectedLabels } =
+              await selectOneoffGroups(groups);
 
             await executeGroupExport(db, targetJids, selectedLabels, {
               forcedTargetList: forcedList,
@@ -328,22 +360,8 @@ export function registerOneoff(program: Command): void {
             forcedList = "lock";
           }
 
-          const targetJids = await searchCheckbox({
-            message:
-              "Select group chats (Type to filter, Space to check, Enter to submit):",
-            pageSize: 16,
-            required: true,
-            choices: groups.map((g) => ({
-              name: formatGroupLabel(g),
-              value: g.jidRowId,
-              category: g.communityName ?? "Standalone Groups",
-            })),
-          });
-
-          const selectedGroups = groups.filter((g) =>
-            targetJids.includes(g.jidRowId),
-          );
-          const selectedLabels = selectedGroups.map((g) => formatGroupLabel(g));
+          const { targetJids, selectedLabels } =
+            await selectOneoffGroups(groups);
 
           await executeGroupExport(db, targetJids, selectedLabels, {
             forcedTargetList: forcedList,
@@ -358,15 +376,8 @@ export function registerOneoff(program: Command): void {
           let resolvedTargets: { label: string; filePath: string }[] = [];
           if (!targets || targets.length === 0) {
             resolvedTargets = resolveDefaultCompareTargets("roomsOrMainLock");
-          } else if (targets.length === 1) {
-            console.error(
-              pc.red(
-                `\n❌ Error: Please provide at least two targets to compare.\n`,
-              ),
-            );
-            process.exit(1);
           } else {
-            resolvedTargets = targets.map((t) => resolveTargetToList(t));
+            resolvedTargets = resolveExplicitCompareTargets(targets, "compare");
           }
 
           console.log(
@@ -497,20 +508,8 @@ export function registerOneoff(program: Command): void {
       "Path to WhatsApp backup file (optional, auto-discovers if omitted)",
     );
   addChatFilterOptions(oneoffExportCmd, "messageExport");
-  oneoffExportCmd
-    .option(
-      "--target <target>",
-      "Chat target to include in a transcript export (repeatable)",
-      collectRepeatable,
-      [] as string[],
-    )
-    .option(
-      "--label <label>",
-      "Label for the matching --target in transcript mode (repeatable)",
-      collectRepeatable,
-      [] as string[],
-    )
-    .action(handleChatExport);
+  addChatExportOptions(oneoffExportCmd);
+  oneoffExportCmd.action(handleChatExport);
 
   const oneoffSearchCmd = oneoffChatsCmd
     .command("search <query>")
@@ -526,16 +525,8 @@ export function registerOneoff(program: Command): void {
       "Path to WhatsApp backup file (optional, auto-discovers if omitted)",
     );
   addChatFilterOptions(oneoffSearchCmd, "messageSearch");
-  oneoffSearchCmd
-    .option(
-      "-l, --limit <number>",
-      "Limit the number of search results returned",
-    )
-    .option(
-      "-c, --count",
-      "Print the total count of matching messages rather than printing the results",
-    )
-    .action(handleChatSearch);
+  addChatSearchOptions(oneoffSearchCmd);
+  oneoffSearchCmd.action(handleChatSearch);
 
   const oneoffChatsExportCmd = oneoffCmd
     .command("chats-export [target]", { hidden: true })
@@ -548,20 +539,8 @@ export function registerOneoff(program: Command): void {
       "Path to WhatsApp backup file (optional, auto-discovers if omitted)",
     );
   addChatFilterOptions(oneoffChatsExportCmd, "messageExport");
-  oneoffChatsExportCmd
-    .option(
-      "--target <target>",
-      "Chat target to include in a transcript export (repeatable)",
-      collectRepeatable,
-      [] as string[],
-    )
-    .option(
-      "--label <label>",
-      "Label for the matching --target in transcript mode (repeatable)",
-      collectRepeatable,
-      [] as string[],
-    )
-    .action(handleChatExport);
+  addChatExportOptions(oneoffChatsExportCmd);
+  oneoffChatsExportCmd.action(handleChatExport);
 
   const oneoffChatsSearchCmd = oneoffCmd
     .command("chats-search <query>", { hidden: true })
@@ -574,16 +553,8 @@ export function registerOneoff(program: Command): void {
       "Path to WhatsApp backup file (optional, auto-discovers if omitted)",
     );
   addChatFilterOptions(oneoffChatsSearchCmd, "messageSearch");
-  oneoffChatsSearchCmd
-    .option(
-      "-l, --limit <number>",
-      "Limit the number of search results returned",
-    )
-    .option(
-      "-c, --count",
-      "Print the total count of matching messages rather than printing the results",
-    )
-    .action(handleChatSearch);
+  addChatSearchOptions(oneoffChatsSearchCmd);
+  oneoffChatsSearchCmd.action(handleChatSearch);
 
   /**
    * One-off Groups Command Group

@@ -7,10 +7,7 @@ import {
   extractWhatsAppGroupLinksWithSources,
   fetchAllGroups,
 } from "../../services/extractor";
-import {
-  getComparisonDiff,
-  resolveTargetToList,
-} from "../../services/file-manager";
+import { getComparisonDiff } from "../../services/file-manager";
 import { formatPhoneNumber } from "../../services/phone";
 import {
   formatExtractedLinkGroups,
@@ -29,13 +26,15 @@ import {
 } from "../../services/wape-store";
 import {
   resolveDefaultCompareTargets,
+  resolveExplicitCompareTargets,
   resolveOneoffBackupLabel,
   toSaveLinkSources,
+  type CompareTarget,
 } from "../shared";
 import { scanMultipleRooms } from "../scan-flow";
 
 interface ExecuteCompareOptions {
-  targets: { label: string; filePath: string; room?: Room | null }[];
+  targets: CompareTarget[];
   title?: string;
   source?: boolean;
   all?: boolean;
@@ -405,15 +404,8 @@ export function registerCompare(program: Command): void {
 
           if (!targets || targets.length === 0) {
             resolvedTargets = resolveDefaultCompareTargets("mainLock");
-          } else if (targets.length === 1) {
-            console.error(
-              pc.red(
-                `\n❌ Error: Please provide at least two targets to compare.\n`,
-              ),
-            );
-            process.exit(1);
           } else {
-            resolvedTargets = targets.map((t) => resolveTargetToList(t));
+            resolvedTargets = resolveExplicitCompareTargets(targets, "compare");
           }
 
           await executeCompare({
@@ -470,15 +462,8 @@ export function registerCompare(program: Command): void {
 
           if (!targets || targets.length === 0) {
             resolvedTargets = resolveDefaultCompareTargets("roomsOrMainLock");
-          } else if (targets.length === 1) {
-            console.error(
-              pc.red(
-                `\n❌ Error: Please provide at least two targets to bundle.\n`,
-              ),
-            );
-            process.exit(1);
           } else {
-            resolvedTargets = targets.map((t) => resolveTargetToList(t));
+            resolvedTargets = resolveExplicitCompareTargets(targets, "bundle");
           }
 
           await executeBundle(resolvedTargets, options);

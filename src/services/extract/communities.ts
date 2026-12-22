@@ -1,6 +1,7 @@
 import type { AppDatabase } from "../../db";
 import {
   buildAnnouncementByCommunity,
+  isAnnouncementGroupLike,
   resolveCommunityNameMaps,
   type CommunityGroupRow,
 } from "./community-names";
@@ -34,7 +35,7 @@ export function isCommunityRootGroup(group: CommunityGroupLike): boolean {
 export function isCommunityAnnouncementGroup(
   group: CommunityGroupLike,
 ): boolean {
-  return group.isAnnouncement ?? group.groupType === 3;
+  return isAnnouncementGroupLike(group);
 }
 
 /**

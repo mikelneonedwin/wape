@@ -1,0 +1,10 @@
+{
+  "overrides": [
+    {
+      "files": ["README.md", "package.json", "eslint.config.js"],
+      "options": {
+        "endOfLine": "crlf"
+      }
+    }
+  ]
+}

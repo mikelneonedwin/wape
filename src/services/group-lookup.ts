@@ -1,3 +1,4 @@
+import { getRoomGroupIds } from "./store/room-group-keys";
 import type { GroupSummary } from "./extractor";
 import {
   matchesGroupSearchTokens,
@@ -267,7 +268,7 @@ export function resolveGroupLookup(
   }
 
   for (const room of input.rooms) {
-    const ids = room.groupIds ?? room.groupJidRowIds ?? [];
+    const ids = getRoomGroupIds(room);
     const names = room.groupNames ?? [];
     ids.forEach((rawId, index) => {
       const idString = String(rawId);

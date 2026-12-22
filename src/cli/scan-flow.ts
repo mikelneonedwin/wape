@@ -29,7 +29,10 @@ import {
   type RecordProvenanceGroupItem,
   type Room,
 } from "../services/wape-store";
-import { roomGroupIdKeys } from "../services/store/room-group-keys";
+import {
+  roomGroupIdKeys,
+  getRoomGroupIds,
+} from "../services/store/room-group-keys";
 
 /**
  * Scan and export flow: running room and one-off scans, recording their
@@ -90,6 +93,22 @@ function printMonitorAlerts(
     );
   }
   log("");
+}
+
+function defaultSourceLabel(scanType?: string): string {
+  return scanType === "oneoff" ? "One-off Backup" : "Primary Backup";
+}
+
+function missingGroupsBadge(
+  resolved:
+    { resolvedItems?: { isMissing?: boolean; subject: string }[] } | undefined,
+): string {
+  const missingNames = (resolved?.resolvedItems ?? [])
+    .filter((i) => i.isMissing)
+    .map((i) => i.subject);
+  return missingNames.length > 0
+    ? ` • ${pc.yellow(`${missingNames.length} missing/exited skipped`)}`
+    : "";
 }
 
 function printExportReport(report: {
@@ -302,9 +321,7 @@ export async function executeGroupExport(
 
     recordScanProvenance({
       type: options?.scanType ?? "primary",
-      label:
-        options?.sourceLabel ??
-        (options?.scanType === "oneoff" ? "One-off Backup" : "Primary Backup"),
+      label: options?.sourceLabel ?? defaultSourceLabel(options?.scanType),
       ownerPhone: options?.ownerPhone ?? null,
       ownerLid: options?.ownerLid ?? null,
       groups: provenanceGroups,
@@ -393,9 +410,7 @@ export async function scanMultipleRooms(
 
   const syncResults = syncRoomsBatchToStore({
     scanType: opts?.scanType ?? "primary",
-    sourceLabel:
-      opts?.sourceLabel ??
-      (opts?.scanType === "oneoff" ? "One-off Backup" : "Primary Backup"),
+    sourceLabel: opts?.sourceLabel ?? defaultSourceLabel(opts?.scanType),
     ownerPhone: opts?.ownerPhone ?? null,
     ownerLid: opts?.ownerLid ?? null,
     rooms: roomItems,
@@ -406,14 +421,7 @@ export async function scanMultipleRooms(
   for (const room of rooms) {
     const resolved = roomResolvedMap.get(room.id);
     const activeJids = resolved?.activeJidRowIds ?? [];
-    const missingNames = (resolved?.resolvedItems ?? [])
-      .filter((i) => i.isMissing)
-      .map((i) => i.subject);
-
-    const missingBadge =
-      missingNames.length > 0
-        ? ` • ${pc.yellow(`${missingNames.length} missing/exited skipped`)}`
-        : "";
+    const missingBadge = missingGroupsBadge(resolved);
 
     console.log(
       pc.cyan(
@@ -474,14 +482,7 @@ export async function scanSingleRoom(
   const labels = resolved.resolvedItems
     .filter((i) => !i.isMissing)
     .map((i) => formatGroupLabel(i));
-  const missingNames = resolved.resolvedItems
-    .filter((i) => i.isMissing)
-    .map((i) => i.subject);
-
-  const missingBadge =
-    missingNames.length > 0
-      ? ` • ${pc.yellow(`${missingNames.length} missing/exited skipped`)}`
-      : "";
+  const missingBadge = missingGroupsBadge(resolved);
 
   const log = opts?.stdout ? console.error : console.log;
   log(
@@ -504,9 +505,7 @@ export async function scanSingleRoom(
     forcedTargetList: forcedList,
     roomContext: room,
     scanType: opts?.scanType ?? "primary",
-    sourceLabel:
-      opts?.sourceLabel ??
-      (opts?.scanType === "oneoff" ? "One-off Backup" : "Primary Backup"),
+    sourceLabel: opts?.sourceLabel ?? defaultSourceLabel(opts?.scanType),
     ownerPhone: opts?.ownerPhone ?? null,
     ownerLid: opts?.ownerLid ?? null,
     allGroups: groups,
@@ -540,7 +539,7 @@ export function handleOneoffGroupSearch(
   for (const room of allRooms) {
     const rName = room.id;
 
-    for (const rawId of room.groupIds ?? room.groupJidRowIds ?? []) {
+    for (const rawId of getRoomGroupIds(room)) {
       for (const key of roomGroupIdKeys(rawId)) {
         const list = roomByJid.get(key) ?? [];
         if (!list.includes(rName)) list.push(rName);

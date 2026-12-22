@@ -1,3 +1,4 @@
+import { getRoomGroupIds } from "../../services/store/room-group-keys";
 import type { Command } from "commander";
 import pc from "picocolors";
 import { input, select } from "../prompt";
@@ -70,7 +71,7 @@ export async function handleReset(
     });
 
     allRooms.forEach((r) => {
-      const count = (r.groupIds ?? r.groupJidRowIds ?? []).length;
+      const count = getRoomGroupIds(r).length;
       choices.push({
         name: `🏠 Room: ${r.id} (${count} groups, list: ${r.targetList ?? r.id})`,
         value: { type: "room", name: r.id, label: r.id },

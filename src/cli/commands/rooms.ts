@@ -1,5 +1,4 @@
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { getRoomGroupIds } from "../../services/store/room-group-keys";
 import type { Command } from "commander";
 import pc from "picocolors";
 import {
@@ -9,7 +8,6 @@ import {
 } from "../../services/extractor";
 import {
   mergeContactsIntoFile,
-  readContactsFromFile,
   unmergeContactsFromFile,
 } from "../../services/file-manager";
 import {
@@ -49,6 +47,7 @@ import {
 import { loadDbAndGroups } from "../shared";
 import { scanMultipleRooms, scanSingleRoom } from "../scan-flow";
 import { registerRoomCompareAndBundle } from "./rooms-compare";
+import { printPatchReport, readContactsFromPatchFiles } from "./target-ops";
 
 export function registerRooms(program: Command): void {
   /**
@@ -101,7 +100,7 @@ export function registerRooms(program: Command): void {
           const pickedRoomId = await select<string>({
             message: "Select room to inspect:",
             choices: rooms.map((r) => {
-              const count = (r.groupIds ?? r.groupJidRowIds ?? []).length;
+              const count = getRoomGroupIds(r).length;
               return {
                 name: `${r.id} ${pc.dim(`(${count} groups)`)}`,
                 value: r.id,
@@ -154,7 +153,7 @@ export function registerRooms(program: Command): void {
           const pickedRoomId = await select<string>({
             message: "Select room to view groups:",
             choices: rooms.map((r) => {
-              const count = (r.groupIds ?? r.groupJidRowIds ?? []).length;
+              const count = getRoomGroupIds(r).length;
               return {
                 name: `${r.id} ${pc.dim(`(${count} groups)`)}`,
                 value: r.id,
@@ -282,8 +281,7 @@ export function registerRooms(program: Command): void {
             const pickedRoomId = await select<string>({
               message: "Select room to rank:",
               choices: rooms.map((item) => {
-                const count = (item.groupIds ?? item.groupJidRowIds ?? [])
-                  .length;
+                const count = getRoomGroupIds(item).length;
                 return {
                   name: `${item.id} ${pc.dim(`(${count} groups)`)}`,
                   value: item.id,
@@ -624,7 +622,7 @@ export function registerRooms(program: Command): void {
         const picked = await select<string>({
           message: "Select room to reset:",
           choices: rooms.map((r) => {
-            const count = (r.groupIds ?? r.groupJidRowIds ?? []).length;
+            const count = getRoomGroupIds(r).length;
             return {
               name: `${pc.bold(r.id)} (${count} groups, list: ${r.targetList ?? r.id})`,
               value: r.id,
@@ -699,19 +697,7 @@ export function registerRooms(program: Command): void {
         const targetListName = room.targetList
           ? normalizeListName(room.targetList)
           : room.id;
-        const allNewContacts = new Set<string>();
-
-        for (const f of files) {
-          const resolvedPath = resolve(f);
-          if (!existsSync(resolvedPath)) {
-            console.error(
-              pc.red(`\n❌ Error: File '${f}' not found at ${resolvedPath}\n`),
-            );
-            process.exit(1);
-          }
-          const contacts = readContactsFromFile(resolvedPath);
-          for (const c of contacts) allNewContacts.add(c);
-        }
+        const allNewContacts = readContactsFromPatchFiles(files);
 
         if (allNewContacts.size === 0) {
           console.log(
@@ -727,27 +713,16 @@ export function registerRooms(program: Command): void {
           allNewContacts,
         );
 
-        console.log(pc.green("\n" + "=".repeat(58)));
-        console.log(
-          pc.bold(pc.green(`        PATCH REPORT: Room '${room.id}'`)),
-        );
-        console.log("=".repeat(58));
-        console.log(
-          `${pc.bold("Target List:")}             ${pc.cyan(targetListName)}`,
-        );
-        console.log(
-          `${pc.bold("Source File(s):")}          ${files.join(", ")}`,
-        );
-        console.log(
-          `${pc.bold("Valid Extracts Found:")}    ${pc.yellow(mergeResult.uniqueExtractsCount.toLocaleString())}`,
-        );
-        console.log(
-          `${pc.bold("New Contacts Added:")}      ${pc.green("+" + mergeResult.addedCount.toLocaleString())}`,
-        );
-        console.log(
-          `${pc.bold("Total Contacts in Room:")}  ${pc.magenta(mergeResult.totalCount.toLocaleString())}`,
-        );
-        console.log("=".repeat(58) + "\n");
+        printPatchReport({
+          kind: "patch",
+          targetLabel: `Room '${room.id}'`,
+          targetListPath: targetListName,
+          sourceFiles: files,
+          uniqueExtractsCount: mergeResult.uniqueExtractsCount,
+          changedCount: mergeResult.addedCount,
+          totalLabel: "Total Contacts in Room:",
+          totalCount: mergeResult.totalCount,
+        });
       } catch (error) {
         console.error(
           pc.red(
@@ -778,19 +753,7 @@ export function registerRooms(program: Command): void {
         const targetListName = room.targetList
           ? normalizeListName(room.targetList)
           : room.id;
-        const allRemoveContacts = new Set<string>();
-
-        for (const f of files) {
-          const resolvedPath = resolve(f);
-          if (!existsSync(resolvedPath)) {
-            console.error(
-              pc.red(`\n❌ Error: File '${f}' not found at ${resolvedPath}\n`),
-            );
-            process.exit(1);
-          }
-          const contacts = readContactsFromFile(resolvedPath);
-          for (const c of contacts) allRemoveContacts.add(c);
-        }
+        const allRemoveContacts = readContactsFromPatchFiles(files);
 
         if (allRemoveContacts.size === 0) {
           console.log(
@@ -806,27 +769,16 @@ export function registerRooms(program: Command): void {
           allRemoveContacts,
         );
 
-        console.log(pc.yellow("\n" + "=".repeat(58)));
-        console.log(
-          pc.bold(pc.yellow(`       UNPATCH REPORT: Room '${room.id}'`)),
-        );
-        console.log("=".repeat(58));
-        console.log(
-          `${pc.bold("Target List:")}             ${pc.cyan(targetListName)}`,
-        );
-        console.log(
-          `${pc.bold("Source File(s):")}          ${files.join(", ")}`,
-        );
-        console.log(
-          `${pc.bold("Valid Extracts Found:")}    ${pc.yellow(unmergeResult.uniqueExtractsCount.toLocaleString())}`,
-        );
-        console.log(
-          `${pc.bold("Contacts Removed:")}        ${pc.red("-" + unmergeResult.removedCount.toLocaleString())}`,
-        );
-        console.log(
-          `${pc.bold("Total Contacts in Room:")}  ${pc.magenta(unmergeResult.totalCount.toLocaleString())}`,
-        );
-        console.log("=".repeat(58) + "\n");
+        printPatchReport({
+          kind: "unpatch",
+          targetLabel: `Room '${room.id}'`,
+          targetListPath: targetListName,
+          sourceFiles: files,
+          uniqueExtractsCount: unmergeResult.uniqueExtractsCount,
+          changedCount: unmergeResult.removedCount,
+          totalLabel: "Total Contacts in Room:",
+          totalCount: unmergeResult.totalCount,
+        });
       } catch (error) {
         console.error(
           pc.red(

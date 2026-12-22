@@ -1,3 +1,4 @@
+import { getRoomGroupIds } from "./room-group-keys";
 import { parseDateRange, type ExportFilterOptions } from "../chat-exporter";
 import { getWapeDb } from "./db";
 import { getRooms } from "./rooms";
@@ -28,7 +29,7 @@ export function getSavedLinks(
       if (!room) {
         throw new Error(`Room '${filterOpts.room}' not found.`);
       }
-      const groupIds = room.groupIds ?? [];
+      const groupIds = getRoomGroupIds(room);
       if (groupIds.length === 0) {
         return [];
       }
