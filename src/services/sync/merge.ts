@@ -512,14 +512,69 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
     }
 
     const insertMonitoredContact = db.prepare(
-      `INSERT OR IGNORE INTO monitored_contacts (phone, created_at) VALUES (?, ?)`,
+      `INSERT OR IGNORE INTO monitored_contacts
+         (phone, created_at, rooms_updated_at)
+       VALUES (?, ?, ?)`,
+    );
+    const selectMonitoredContact = db.prepare(
+      `SELECT rooms_updated_at FROM monitored_contacts WHERE phone = ?`,
+    );
+    const selectMonitorRooms = db.prepare(
+      `SELECT room_id FROM monitored_contact_rooms WHERE phone = ? ORDER BY room_id ASC`,
+    );
+    const deleteMonitorRooms = db.prepare(
+      `DELETE FROM monitored_contact_rooms WHERE phone = ?`,
+    );
+    const insertMonitorRoom = db.prepare(
+      `INSERT OR IGNORE INTO monitored_contact_rooms (phone, room_id) VALUES (?, ?)`,
+    );
+    const touchMonitorRooms = db.prepare(
+      `UPDATE monitored_contacts SET rooms_updated_at = ? WHERE phone = ?`,
     );
     for (const item of incomingDb.monitoredContacts ?? []) {
       const phone = String(item.phone ?? "").trim();
       if (!phone) continue;
       const createdAt = Number(item.createdAt) || now;
-      const result = insertMonitoredContact.run(phone, createdAt);
-      if (result.changes > 0) received.monitoredContacts++;
+      const roomIds = Array.from(
+        new Set(
+          (item.roomIds ?? [])
+            .map((roomId) => String(roomId).trim().toLowerCase())
+            .filter(Boolean),
+        ),
+      ).sort();
+      const roomsUpdatedAt = Number(item.roomsUpdatedAt) || 0;
+      const result = insertMonitoredContact.run(
+        phone,
+        createdAt,
+        roomsUpdatedAt || null,
+      );
+      const inserted = result.changes > 0;
+      if (inserted) received.monitoredContacts++;
+
+      const existing = selectMonitoredContact.get(phone) as {
+        rooms_updated_at: number | null;
+      } | null;
+      if (!existing) continue;
+      const existingRooms = (
+        selectMonitorRooms.all(phone) as { room_id: string }[]
+      ).map((row) => row.room_id);
+      // Compare the version numerically, then the full room set, so two
+      // devices that changed it in the same millisecond still converge.
+      const existingVersion = existing.rooms_updated_at ?? 0;
+      const incomingRoomKey = roomIds.join("\0");
+      const existingRoomKey = existingRooms.join("\0");
+      if (
+        roomsUpdatedAt > existingVersion ||
+        (roomsUpdatedAt === existingVersion &&
+          incomingRoomKey > existingRoomKey)
+      ) {
+        deleteMonitorRooms.run(phone);
+        for (const roomId of roomIds) {
+          insertMonitorRoom.run(phone, roomId);
+        }
+        touchMonitorRooms.run(roomsUpdatedAt || null, phone);
+        if (!inserted) received.monitoredContacts++;
+      }
     }
 
     const selectMonitorSighting = db.prepare(

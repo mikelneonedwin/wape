@@ -53,6 +53,7 @@ function toMonitorGroups(
     const meta = groupsByJidRowId?.get(jidRowId);
     return {
       jid: meta?.jidString ?? String(jidRowId),
+      rowId: jidRowId,
       subject: meta?.subject ?? `Group ${jidRowId}`,
       phones: groupPhonesMap.get(jidRowId) ?? [],
     };

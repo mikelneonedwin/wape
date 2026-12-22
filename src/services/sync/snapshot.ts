@@ -169,9 +169,28 @@ export function createSyncSnapshot(): SyncSnapshot {
 
   const monitoredContacts = db
     .query(
-      `SELECT phone, created_at FROM monitored_contacts ORDER BY phone ASC`,
+      `SELECT phone, created_at, rooms_updated_at
+       FROM monitored_contacts
+       ORDER BY phone ASC`,
     )
-    .all() as { phone: string; created_at: number }[];
+    .all() as {
+    phone: string;
+    created_at: number;
+    rooms_updated_at: number | null;
+  }[];
+
+  const monitorRoomRows = db
+    .query(
+      `SELECT phone, room_id FROM monitored_contact_rooms
+       ORDER BY phone ASC, room_id ASC`,
+    )
+    .all() as { phone: string; room_id: string }[];
+  const monitorRoomsByPhone = new Map<string, string[]>();
+  for (const row of monitorRoomRows) {
+    const list = monitorRoomsByPhone.get(row.phone) ?? [];
+    list.push(row.room_id);
+    monitorRoomsByPhone.set(row.phone, list);
+  }
 
   const monitorSightings = db
     .query(
@@ -299,6 +318,8 @@ export function createSyncSnapshot(): SyncSnapshot {
       monitoredContacts: monitoredContacts.map((row) => ({
         phone: row.phone,
         createdAt: row.created_at,
+        roomIds: monitorRoomsByPhone.get(row.phone) ?? [],
+        roomsUpdatedAt: row.rooms_updated_at ?? undefined,
       })),
       monitorSightings: monitorSightings.map((row) => ({
         phone: row.phone,

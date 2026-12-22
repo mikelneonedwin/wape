@@ -48,6 +48,9 @@ export interface SyncContactGroupSourceRecord {
 export interface SyncMonitoredContactRecord {
   phone: string;
   createdAt: number;
+  // Optional so snapshots from older peers without room filters still merge.
+  roomIds?: string[];
+  roomsUpdatedAt?: number;
 }
 
 export interface SyncMonitorSightingRecord {

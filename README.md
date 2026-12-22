@@ -348,9 +348,18 @@ Pin a contact once, and every later scan that covers a group they belong to tell
 wape monitor add 08123456789
 wape monitor add 08123456789 08098765432
 
-# List monitored contacts with known group counts and last sighting
+# Add contacts already limited to one or more rooms
+wape monitor add 08123456789 08098765432 --room my-room --room other-room
+
+# List monitored contacts with known group counts, rooms and last sighting
 wape monitor list
 wape monitor
+
+# Show, add, remove, or clear rooms for specific contacts
+wape monitor room 08123456789
+wape monitor room 08123456789 --room my-room --room other-room
+wape monitor room 08123456789 --remove my-room
+wape monitor room 08123456789 --clear
 
 # Stop watching
 wape monitor remove 08123456789
@@ -364,6 +373,8 @@ When a scan finds a monitored contact in a group wape had not seen them in befor
 ```
 
 Each contact-group pair is reported once. Adding a monitor folds in the groups wape already knows for that contact from earlier scans, so only genuinely new appearances are announced, and a scan that skips provenance (`--stdout`) still remembers what it reported. Monitors and their sightings live in `wape.db` and travel between devices with `wape sync`.
+
+By default every new group alerts. Each monitored contact can be limited to one or more rooms, matched by JID or backup row ID, so different contacts can watch different rooms and one contact can watch several. A sighting outside all of that contact's rooms is skipped without being remembered, so adding, removing, or clearing rooms later can still alert for it. `wape monitor list` shows each contact's rooms. Room filters live with the monitor records in `wape.db`, so they travel with `wape sync`.
 
 ---
 

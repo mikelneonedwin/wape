@@ -3,13 +3,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
+  addMonitoredContactRooms,
   addMonitoredContacts,
   checkMonitoredContacts,
   getMonitoredContacts,
+  removeMonitoredContactRooms,
   removeMonitoredContacts,
 } from "../src/services/monitor";
 import { applySyncSnapshot, createSyncSnapshot } from "../src/services/sync";
-import { recordScanProvenance } from "../src/services/wape-store";
+import { recordScanProvenance, saveRoom } from "../src/services/wape-store";
 
 let homeDir = "";
 let previousHome = "";
@@ -160,6 +162,209 @@ describe("monitored contacts", () => {
           { jid: "111@g.us", subject: "Alpha", phones: ["08012345678"] },
         ]),
       ).toEqual([]);
+    } finally {
+      rmSync(otherDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("per-contact monitor room filters", () => {
+  const phoneA = "08012345678";
+  const phoneB = "08098765432";
+  const normalizedA = "+2348012345678";
+  const normalizedB = "+2348098765432";
+
+  function saveMonitorRoom(id: string, groupIds: (string | number)[]) {
+    saveRoom({
+      id,
+      groupIds,
+      groupNames: groupIds.map(String),
+      createdAt: 1,
+      updatedAt: 1,
+    });
+  }
+
+  function monitoredRooms(): Map<string, string[]> {
+    return new Map(
+      getMonitoredContacts().map((monitor) => [monitor.phone, monitor.roomIds]),
+    );
+  }
+
+  it("keeps alerting for every new group when no contact has a room", () => {
+    addMonitoredContacts([phoneA]);
+
+    const alerts = checkMonitoredContacts([
+      { jid: "111@g.us", subject: "Alpha", phones: [phoneA] },
+      { jid: "222@g.us", subject: "Beta", phones: [phoneA] },
+    ]);
+    expect(alerts.map((alert) => alert.groupJid)).toEqual([
+      "111@g.us",
+      "222@g.us",
+    ]);
+  });
+
+  it("applies rooms only to the contacts they are set on", () => {
+    saveMonitorRoom("room-a", ["111@g.us"]);
+    addMonitoredContacts([phoneA, phoneB]);
+    addMonitoredContactRooms([phoneA], ["room-a"]);
+
+    const alerts = checkMonitoredContacts([
+      { jid: "111@g.us", subject: "Alpha", phones: [phoneA, phoneB] },
+      { jid: "222@g.us", subject: "Beta", phones: [phoneA, phoneB] },
+    ]);
+    expect(alerts.map((alert) => `${alert.phone}:${alert.groupJid}`)).toEqual([
+      `${normalizedA}:111@g.us`,
+      `${normalizedB}:111@g.us`,
+      `${normalizedB}:222@g.us`,
+    ]);
+  });
+
+  it("alerts when a group belongs to any of a contact's rooms", () => {
+    saveMonitorRoom("room-a", ["111@g.us"]);
+    saveMonitorRoom("room-b", ["222@g.us"]);
+    addMonitoredContacts([phoneA]);
+    addMonitoredContactRooms([phoneA], ["room-a", "room-b"]);
+
+    const alerts = checkMonitoredContacts([
+      { jid: "111@g.us", subject: "Alpha", phones: [phoneA] },
+      { jid: "222@g.us", subject: "Beta", phones: [phoneA] },
+      { jid: "333@g.us", subject: "Gamma", phones: [phoneA] },
+    ]);
+    expect(alerts.map((alert) => alert.groupJid)).toEqual([
+      "111@g.us",
+      "222@g.us",
+    ]);
+    expect(monitoredRooms().get(normalizedA)).toEqual(["room-a", "room-b"]);
+  });
+
+  it("matches room groups stored as JIDs or backup row IDs", () => {
+    saveMonitorRoom("room-a", ["111@g.us", 1270]);
+    addMonitoredContacts([phoneA]);
+    addMonitoredContactRooms([phoneA], ["room-a"]);
+
+    const alerts = checkMonitoredContacts([
+      { jid: "111@g.us", subject: "Alpha", phones: [phoneA] },
+      {
+        jid: "120363000000000000@g.us",
+        rowId: 1270,
+        subject: "Beta",
+        phones: [phoneA],
+      },
+      { jid: "333@g.us", subject: "Gamma", phones: [phoneA] },
+    ]);
+    expect(alerts.map((alert) => alert.groupJid)).toEqual([
+      "111@g.us",
+      "120363000000000000@g.us",
+    ]);
+  });
+
+  it("suppresses sightings outside every room without marking them seen", () => {
+    saveMonitorRoom("room-a", ["111@g.us"]);
+    saveMonitorRoom("room-b", ["222@g.us"]);
+    addMonitoredContacts([phoneA]);
+    addMonitoredContactRooms([phoneA], ["room-a"]);
+
+    expect(
+      checkMonitoredContacts([
+        { jid: "222@g.us", subject: "Beta", phones: [phoneA] },
+      ]),
+    ).toEqual([]);
+    expect(getMonitoredContacts()[0]?.knownGroupCount).toBe(0);
+
+    addMonitoredContactRooms([phoneA], ["room-b"]);
+    expect(
+      checkMonitoredContacts([
+        { jid: "222@g.us", subject: "Beta", phones: [phoneA] },
+      ]),
+    ).toHaveLength(1);
+  });
+
+  it("alerts after a room change even when a suppressed scan recorded provenance", () => {
+    saveMonitorRoom("room-a", ["111@g.us"]);
+    saveMonitorRoom("room-b", ["222@g.us"]);
+    addMonitoredContacts([phoneA], { roomIds: ["room-a"] });
+    recordSource([{ jid: "222@g.us", subject: "Beta", phones: [phoneA] }], {
+      type: "oneoff",
+      label: "Client Phone",
+    });
+
+    expect(
+      checkMonitoredContacts([
+        { jid: "222@g.us", subject: "Beta", phones: [phoneA] },
+      ]),
+    ).toEqual([]);
+
+    addMonitoredContactRooms([phoneA], ["room-b"]);
+    expect(
+      checkMonitoredContacts([
+        { jid: "222@g.us", subject: "Beta", phones: [phoneA] },
+      ]),
+    ).toHaveLength(1);
+  });
+
+  it("removes one room or every room for specific contacts", () => {
+    saveMonitorRoom("room-a", ["111@g.us"]);
+    saveMonitorRoom("room-b", ["222@g.us"]);
+    addMonitoredContacts([phoneA, phoneB]);
+    addMonitoredContactRooms([phoneA, phoneB], ["room-a", "room-b"]);
+
+    const removedOne = removeMonitoredContactRooms([phoneA], ["room-a"]);
+    expect(removedOne.changed).toEqual([normalizedA]);
+    expect(monitoredRooms().get(normalizedA)).toEqual(["room-b"]);
+    expect(monitoredRooms().get(normalizedB)).toEqual(["room-a", "room-b"]);
+
+    const cleared = removeMonitoredContactRooms([phoneA], null);
+    expect(cleared.changed).toEqual([normalizedA]);
+    expect(monitoredRooms().get(normalizedA)).toEqual([]);
+    expect(monitoredRooms().get(normalizedB)).toEqual(["room-a", "room-b"]);
+
+    const unchanged = removeMonitoredContactRooms([phoneA], ["room-a"]);
+    expect(unchanged.unchanged).toEqual([normalizedA]);
+  });
+
+  it("adds multiple contacts with multiple rooms and unions later rooms", () => {
+    const first = addMonitoredContacts([phoneA, phoneB], {
+      roomIds: ["room-b", "room-a", "room-a"],
+    });
+    expect(first.contactRooms.get(normalizedA)).toEqual(["room-a", "room-b"]);
+    expect(first.contactRooms.get(normalizedB)).toEqual(["room-a", "room-b"]);
+
+    const second = addMonitoredContacts([phoneA], { roomIds: ["room-c"] });
+    expect(second.alreadyMonitored).toEqual([normalizedA]);
+    expect(second.contactRooms.get(normalizedA)).toEqual([
+      "room-a",
+      "room-b",
+      "room-c",
+    ]);
+  });
+
+  it("carries per-contact room filters through a sync snapshot", () => {
+    const otherDir = mkdtempSync(
+      join(tmpdir(), "wape-monitor-room-sync-test-"),
+    );
+    try {
+      addMonitoredContacts([phoneA]);
+      addMonitoredContactRooms([phoneA], ["room-a", "room-b"]);
+      const snapshot = createSyncSnapshot();
+
+      process.env.WAPE_HOME = otherDir;
+      const applied = applySyncSnapshot(snapshot);
+
+      expect(applied.received.monitoredContacts).toBe(1);
+      expect(getMonitoredContacts()).toEqual([
+        expect.objectContaining({
+          phone: normalizedA,
+          roomIds: ["room-a", "room-b"],
+        }),
+      ]);
+
+      removeMonitoredContactRooms([phoneA], null);
+      const clearedSnapshot = createSyncSnapshot();
+      process.env.WAPE_HOME = homeDir;
+      const clearedApply = applySyncSnapshot(clearedSnapshot);
+
+      expect(clearedApply.received.monitoredContacts).toBe(1);
+      expect(getMonitoredContacts()[0]?.roomIds).toEqual([]);
     } finally {
       rmSync(otherDir, { recursive: true, force: true });
     }

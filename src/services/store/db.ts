@@ -165,7 +165,14 @@ function initWapeDbSchema(db: Database): void {
 
     CREATE TABLE IF NOT EXISTS monitored_contacts (
       phone TEXT PRIMARY KEY,
-      created_at INTEGER NOT NULL
+      created_at INTEGER NOT NULL,
+      rooms_updated_at INTEGER
+    );
+
+    CREATE TABLE IF NOT EXISTS monitored_contact_rooms (
+      phone TEXT NOT NULL REFERENCES monitored_contacts(phone) ON DELETE CASCADE,
+      room_id TEXT NOT NULL,
+      PRIMARY KEY (phone, room_id)
     );
 
     CREATE TABLE IF NOT EXISTS monitor_group_sightings (
@@ -228,6 +235,45 @@ function initWapeDbSchema(db: Database): void {
   const sourcesColNames = new Set(sourcesCols.map((c) => c.name));
   if (!sourcesColNames.has("owner_lid")) {
     db.run(`ALTER TABLE sources ADD COLUMN owner_lid TEXT`);
+  }
+
+  // Each monitor can be limited to several rooms. Older databases kept a
+  // single room on the monitor row, so fold that value into the room table
+  // once and clear the legacy columns. rooms_updated_at lets sync carry both
+  // added and cleared rooms between devices.
+  const monitoredContactCols = db
+    .query(`PRAGMA table_info(monitored_contacts)`)
+    .all() as { name: string }[];
+  const monitoredContactColNames = new Set(
+    monitoredContactCols.map((c) => c.name),
+  );
+  const hasLegacyRoomColumn = monitoredContactColNames.has("room_id");
+  const hasLegacyRoomUpdatedColumn =
+    monitoredContactColNames.has("room_updated_at");
+  if (!monitoredContactColNames.has("rooms_updated_at")) {
+    db.run(
+      `ALTER TABLE monitored_contacts ADD COLUMN rooms_updated_at INTEGER`,
+    );
+  }
+  if (hasLegacyRoomColumn) {
+    db.transaction(() => {
+      db.run(
+        `INSERT OR IGNORE INTO monitored_contact_rooms (phone, room_id)
+         SELECT phone, LOWER(TRIM(room_id)) FROM monitored_contacts
+         WHERE room_id IS NOT NULL AND TRIM(room_id) <> ''`,
+      );
+      if (hasLegacyRoomUpdatedColumn) {
+        db.run(
+          `UPDATE monitored_contacts
+           SET rooms_updated_at = MAX(COALESCE(rooms_updated_at, 0), COALESCE(room_updated_at, 0))
+           WHERE room_updated_at IS NOT NULL`,
+        );
+      }
+      db.run(`UPDATE monitored_contacts SET room_id = NULL`);
+      if (hasLegacyRoomUpdatedColumn) {
+        db.run(`UPDATE monitored_contacts SET room_updated_at = NULL`);
+      }
+    })();
   }
 
   // Ensure default global lists exist
