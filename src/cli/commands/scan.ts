@@ -9,12 +9,8 @@ import {
   normalizeListName,
   type Room,
 } from "../../services/wape-store";
-import {
-  executeGroupExport,
-  loadDbAndGroups,
-  resolveOneoffBackupLabel,
-  scanSingleRoom,
-} from "../shared";
+import { loadDbAndGroups, resolveOneoffBackupLabel } from "../shared";
+import { executeGroupExport, scanSingleRoom } from "../scan-flow";
 
 export function registerScan(program: Command): void {
   /**

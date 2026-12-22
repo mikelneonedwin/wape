@@ -9,6 +9,54 @@ import {
 } from "../../services/wape-store";
 import { executeBundle, executeCompare } from "./compare";
 
+function resolveRoomTargets(
+  roomIds: string[] | undefined,
+  action: "compare" | "bundle",
+): Room[] {
+  const allRooms = getRooms();
+  let targetRooms: Room[] = [];
+
+  if (!roomIds || roomIds.length === 0) {
+    const cfg = getAppConfig();
+    if (cfg.defaultCompareRooms && cfg.defaultCompareRooms.length >= 2) {
+      for (const id of cfg.defaultCompareRooms) {
+        const r = getRoomById(id);
+        if (r) targetRooms.push(r);
+      }
+    }
+    if (targetRooms.length < 2) {
+      if (allRooms.length < 2) {
+        console.error(
+          pc.red(
+            `\n❌ Error: Please provide at least two rooms to ${action} (or configure at least 2 rooms).\n`,
+          ),
+        );
+        process.exit(1);
+      }
+      targetRooms = allRooms;
+    }
+  } else if (roomIds.length === 1) {
+    console.error(
+      pc.red(`\n❌ Error: Please provide at least two rooms to ${action}.\n`),
+    );
+    process.exit(1);
+  } else {
+    for (const id of roomIds) {
+      const r = getRoomById(id);
+      if (!r) {
+        console.error(
+          pc.red(
+            `\n❌ Error: Room '${id}' not found. Use 'wape rooms list' to see all rooms.\n`,
+          ),
+        );
+        process.exit(1);
+      }
+      targetRooms.push(r);
+    }
+  }
+  return targetRooms;
+}
+
 export function registerRoomCompareAndBundle(roomCmd: Command): void {
   roomCmd
     .command("compare [rooms...]", { hidden: true })
@@ -30,52 +78,7 @@ export function registerRoomCompareAndBundle(roomCmd: Command): void {
         options?: { source?: boolean; all?: boolean; interactive?: boolean },
       ) => {
         try {
-          const allRooms = getRooms();
-          let targetRooms: Room[] = [];
-
-          if (!roomIds || roomIds.length === 0) {
-            const cfg = getAppConfig();
-            if (
-              cfg.defaultCompareRooms &&
-              cfg.defaultCompareRooms.length >= 2
-            ) {
-              for (const id of cfg.defaultCompareRooms) {
-                const r = getRoomById(id);
-                if (r) targetRooms.push(r);
-              }
-            }
-            if (targetRooms.length < 2) {
-              if (allRooms.length < 2) {
-                console.error(
-                  pc.red(
-                    `\n❌ Error: Please provide at least two rooms to compare (or configure at least 2 rooms).\n`,
-                  ),
-                );
-                process.exit(1);
-              }
-              targetRooms = allRooms;
-            }
-          } else if (roomIds.length === 1) {
-            console.error(
-              pc.red(
-                `\n❌ Error: Please provide at least two rooms to compare.\n`,
-              ),
-            );
-            process.exit(1);
-          } else {
-            for (const id of roomIds) {
-              const r = getRoomById(id);
-              if (!r) {
-                console.error(
-                  pc.red(
-                    `\n❌ Error: Room '${id}' not found. Use 'wape rooms list' to see all rooms.\n`,
-                  ),
-                );
-                process.exit(1);
-              }
-              targetRooms.push(r);
-            }
-          }
+          const targetRooms = resolveRoomTargets(roomIds, "compare");
 
           const resolvedTargets = targetRooms.map((r) => {
             const listName = r.targetList
@@ -122,52 +125,7 @@ export function registerRoomCompareAndBundle(roomCmd: Command): void {
         options?: { backup?: string; key?: string },
       ) => {
         try {
-          const allRooms = getRooms();
-          let targetRooms: Room[] = [];
-
-          if (!roomIds || roomIds.length === 0) {
-            const cfg = getAppConfig();
-            if (
-              cfg.defaultCompareRooms &&
-              cfg.defaultCompareRooms.length >= 2
-            ) {
-              for (const id of cfg.defaultCompareRooms) {
-                const r = getRoomById(id);
-                if (r) targetRooms.push(r);
-              }
-            }
-            if (targetRooms.length < 2) {
-              if (allRooms.length < 2) {
-                console.error(
-                  pc.red(
-                    `\n❌ Error: Please provide at least two rooms to bundle (or configure at least 2 rooms).\n`,
-                  ),
-                );
-                process.exit(1);
-              }
-              targetRooms = allRooms;
-            }
-          } else if (roomIds.length === 1) {
-            console.error(
-              pc.red(
-                `\n❌ Error: Please provide at least two rooms to bundle.\n`,
-              ),
-            );
-            process.exit(1);
-          } else {
-            for (const id of roomIds) {
-              const r = getRoomById(id);
-              if (!r) {
-                console.error(
-                  pc.red(
-                    `\n❌ Error: Room '${id}' not found. Use 'wape rooms list' to see all rooms.\n`,
-                  ),
-                );
-                process.exit(1);
-              }
-              targetRooms.push(r);
-            }
-          }
+          const targetRooms = resolveRoomTargets(roomIds, "bundle");
 
           const resolvedTargets = targetRooms.map((r) => {
             const listName = r.targetList

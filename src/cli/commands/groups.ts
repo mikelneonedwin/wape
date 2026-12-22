@@ -32,10 +32,10 @@ import {
 } from "../../services/group-lookup";
 import {
   findKnownLabelForIdentity,
-  handleOneoffGroupSearch,
   joinNameParts,
   loadDbAndGroups,
 } from "../shared";
+import { handleOneoffGroupSearch } from "../scan-flow";
 
 /**
  * Ignore Handlers

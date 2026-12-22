@@ -1,7 +1,7 @@
 import { existsSync, renameSync } from "node:fs";
 import type { Room } from "./config";
 import { getWapeDb, getWapeDbFile, normalizeListName } from "./db";
-import { roomGroupIdKeys } from "./internal";
+import { roomGroupIdKeys } from "./room-group-keys";
 import { resolveListFilePath } from "./lists";
 
 /**

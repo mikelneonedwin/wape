@@ -19,21 +19,20 @@ import {
 } from "../room-manager";
 import { interactiveInputAvailable, sourcePicker } from "../prompt";
 import {
-  getAppConfig,
   getContactProvenance,
   getRooms,
   getSavedLinks,
   isGroupInRoom,
-  normalizeListName,
   saveLinks,
   saveNotedComparison,
   type Room,
 } from "../../services/wape-store";
 import {
+  resolveDefaultCompareTargets,
   resolveOneoffBackupLabel,
-  scanMultipleRooms,
   toSaveLinkSources,
 } from "../shared";
+import { scanMultipleRooms } from "../scan-flow";
 
 interface ExecuteCompareOptions {
   targets: { label: string; filePath: string; room?: Room | null }[];
@@ -405,20 +404,7 @@ export function registerCompare(program: Command): void {
           }[] = [];
 
           if (!targets || targets.length === 0) {
-            const cfg = getAppConfig();
-            if (
-              cfg.defaultCompareRooms &&
-              cfg.defaultCompareRooms.length >= 2
-            ) {
-              resolvedTargets = cfg.defaultCompareRooms.map((t) =>
-                resolveTargetToList(t),
-              );
-            } else {
-              resolvedTargets = [
-                { label: "Main List", filePath: "main" },
-                { label: "Lock List", filePath: "lock" },
-              ];
-            }
+            resolvedTargets = resolveDefaultCompareTargets("mainLock");
           } else if (targets.length === 1) {
             console.error(
               pc.red(
@@ -483,39 +469,7 @@ export function registerCompare(program: Command): void {
           let resolvedTargets: { label: string; filePath: string }[] = [];
 
           if (!targets || targets.length === 0) {
-            const cfg = getAppConfig();
-            if (
-              cfg.defaultCompareRooms &&
-              cfg.defaultCompareRooms.length >= 2
-            ) {
-              resolvedTargets = cfg.defaultCompareRooms.map((t) =>
-                resolveTargetToList(t),
-              );
-            } else {
-              const allRooms = getRooms();
-              if (allRooms.length >= 2) {
-                resolvedTargets = allRooms.map((r) => {
-                  const listName = r.targetList
-                    ? normalizeListName(r.targetList)
-                    : r.id;
-                  return {
-                    label: `Room '${r.id}'`,
-                    filePath: listName,
-                  };
-                });
-              } else {
-                resolvedTargets = [
-                  {
-                    label: "Main List",
-                    filePath: "main",
-                  },
-                  {
-                    label: "Lock List",
-                    filePath: "lock",
-                  },
-                ];
-              }
-            }
+            resolvedTargets = resolveDefaultCompareTargets("roomsOrMainLock");
           } else if (targets.length === 1) {
             console.error(
               pc.red(

@@ -4,13 +4,14 @@ import type { Database } from "bun:sqlite";
  * Multi-row VALUES inserts (500 rows per statement). Table/column names
  * are internal constants only; all values stay parameterized.
  */
-export function insertRowsBatched(
-  db: Database,
-  table: string,
-  columns: string,
-  rows: readonly (string | number)[][],
-  ignoreConflicts = false,
-): void {
+export function insertRowsBatched(options: {
+  db: Database;
+  table: string;
+  columns: string;
+  rows: readonly (string | number)[][];
+  ignoreConflicts?: boolean;
+}): void {
+  const { db, table, columns, rows, ignoreConflicts = false } = options;
   if (rows.length === 0) return;
   const columnCount = columns.split(",").length;
   const rowPlaceholders = `(${Array.from({ length: columnCount }, () => "?").join(",")})`;
@@ -63,13 +64,13 @@ export function insertMissingContacts(
   }[];
   const existing = new Set(existingRows.map((r) => r.phone));
   const missing = Array.from(uniquePhones).filter((p) => !existing.has(p));
-  insertRowsBatched(
+  insertRowsBatched({
     db,
-    "contacts",
-    "phone, created_at",
-    missing.map((phone) => [phone, now]),
-    true,
-  );
+    table: "contacts",
+    columns: "phone, created_at",
+    rows: missing.map((phone) => [phone, now]),
+    ignoreConflicts: true,
+  });
   return new Set(missing);
 }
 
@@ -81,12 +82,4 @@ export function loadListContactIdSet(
     .query(`SELECT contact_id FROM list_contacts WHERE list_id = ?`)
     .all(listId) as { contact_id: number }[];
   return new Set(rows.map((r) => r.contact_id));
-}
-
-export function roomGroupIdKeys(rawId: string | number): string[] {
-  const idString = String(rawId).toLowerCase();
-  if (idString.includes("@")) {
-    return [idString];
-  }
-  return [idString, `${idString}@g.us`, `${idString}@s.whatsapp.net`];
 }

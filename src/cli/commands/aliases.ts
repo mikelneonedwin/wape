@@ -1,6 +1,6 @@
 import type { Command } from "commander";
 import { handleIgnore, handleIgnored, handleUnignore } from "./groups";
-import { handlePatch, handleUnpatch } from "./root-ops";
+import { handlePatch, handleUnpatch } from "./target-ops";
 import { handleReset } from "./lists";
 
 export function registerLegacyAliases(program: Command): void {

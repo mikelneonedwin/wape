@@ -1,6 +1,6 @@
 import { normalizeNigerianPhoneNumber } from "../phone";
 import { getWapeDb } from "./db";
-import { insertRowsBatched } from "./internal";
+import { insertRowsBatched } from "./batched-writes";
 
 export interface GroupNoveltyCounts {
   novelPhones: number;
@@ -260,20 +260,20 @@ export function backfillGroupContributionsFromBackup(
   }
 
   db.transaction(() => {
-    insertRowsBatched(
+    insertRowsBatched({
       db,
-      "group_contributions",
-      "group_jid, item_kind, item_key, produced_at",
-      phoneStaged,
-      true,
-    );
-    insertRowsBatched(
+      table: "group_contributions",
+      columns: "group_jid, item_kind, item_key, produced_at",
+      rows: phoneStaged,
+      ignoreConflicts: true,
+    });
+    insertRowsBatched({
       db,
-      "group_contributions",
-      "group_jid, item_kind, item_key, produced_at",
-      linkStaged,
-      true,
-    );
+      table: "group_contributions",
+      columns: "group_jid, item_kind, item_key, produced_at",
+      rows: linkStaged,
+      ignoreConflicts: true,
+    });
     db.query(
       `INSERT OR REPLACE INTO group_contributions_backfill (id, completed_at) VALUES (1, ?)`,
     ).run(Date.now());

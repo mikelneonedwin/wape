@@ -1,11 +1,7 @@
-import {
-  getWapeDb,
-  invalidateRoomsCache,
-  normalizeListName,
-  sanitizeParticipantCount,
-  saveAppConfig,
-  type AppConfig,
-} from "../wape-store";
+import { saveAppConfig, type AppConfig } from "../store/config";
+import { getWapeDb, normalizeListName } from "../store/db";
+import { sanitizeParticipantCount } from "../store/provenance";
+import { invalidateRoomsCache } from "../store/rooms";
 import {
   SYNC_PROTOCOL_VERSION,
   type SyncConfigSnapshot,

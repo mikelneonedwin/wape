@@ -1,5 +1,9 @@
 import type { AppDatabase } from "../../db";
-import { resolveCommunityNameMaps, type CommunityGroupRow } from "./internal";
+import {
+  buildAnnouncementByCommunity,
+  resolveCommunityNameMaps,
+  type CommunityGroupRow,
+} from "./community-names";
 
 export interface GroupSummary {
   jidRowId: number;
@@ -43,19 +47,11 @@ export function isCommunityAnnouncementGroup(
 export function collapseCommunityGroups<T extends CommunityGroupLike>(
   items: T[],
 ): T[] {
-  const announcementByCommunity = new Map<string, T>();
+  const announcementByCommunity = buildAnnouncementByCommunity(items);
   const rootCommunityNames = new Set<string>();
   for (const item of items) {
     if (isCommunityRootGroup(item)) {
       rootCommunityNames.add(item.communityName ?? item.subject);
-    }
-    if (!isCommunityAnnouncementGroup(item) || !item.communityName) continue;
-    const existing = announcementByCommunity.get(item.communityName);
-    if (
-      !existing ||
-      (item.participantCount ?? 0) > (existing.participantCount ?? 0)
-    ) {
-      announcementByCommunity.set(item.communityName, item);
     }
   }
 
@@ -181,14 +177,7 @@ export function resolveCommunityRankGroups(
   roomGroups: GroupSummary[],
   allGroups: GroupSummary[],
 ): (GroupSummary & { statsJidRowId?: number })[] {
-  const announcementByCommunity = new Map<string, GroupSummary>();
-  for (const group of allGroups) {
-    if (!group.isAnnouncement || !group.communityName) continue;
-    const existing = announcementByCommunity.get(group.communityName);
-    if (!existing || group.participantCount > existing.participantCount) {
-      announcementByCommunity.set(group.communityName, group);
-    }
-  }
+  const announcementByCommunity = buildAnnouncementByCommunity(allGroups);
 
   const byStatsSource = new Map<
     number,

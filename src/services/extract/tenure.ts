@@ -1,7 +1,7 @@
 import type { AppDatabase } from "../../db";
 import { normalizeNigerianPhoneNumber } from "../phone";
 import { getExitedGroupJids } from "./exits";
-import { timestampToMs } from "./internal";
+import { timestampToMs } from "./time";
 import { detectWhatsAppOwnerPhone } from "./owner";
 
 /**

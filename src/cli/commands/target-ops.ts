@@ -418,7 +418,7 @@ export function handleMove(from: string, to: string) {
   }
 }
 
-export function registerRootOps(program: Command): void {
+export function registerTargetOps(program: Command): void {
   program
     .command("stats [targets...]")
     .description(

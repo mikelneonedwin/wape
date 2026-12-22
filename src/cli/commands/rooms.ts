@@ -46,7 +46,8 @@ import {
   type GroupNoveltyCounts,
   type Room,
 } from "../../services/wape-store";
-import { loadDbAndGroups, scanMultipleRooms, scanSingleRoom } from "../shared";
+import { loadDbAndGroups } from "../shared";
+import { scanMultipleRooms, scanSingleRoom } from "../scan-flow";
 import { registerRoomCompareAndBundle } from "./rooms-compare";
 
 export function registerRooms(program: Command): void {

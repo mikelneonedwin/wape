@@ -1,7 +1,11 @@
 import type { AppDatabase } from "../../db";
-import { saveRoom, type Room } from "../wape-store";
+import type { Room } from "../store/config";
+import { saveRoom } from "../store/rooms";
 import type { GroupSummary } from "./communities";
-import { resolveCommunityNameMaps } from "./internal";
+import {
+  buildAnnouncementByCommunity,
+  resolveCommunityNameMaps,
+} from "./community-names";
 
 export async function fetchAllGroups(
   db: AppDatabase,
@@ -212,14 +216,12 @@ export async function fetchAllGroups(
   // The root chat only lists the members you can see, while its announcement
   // group holds the whole community, so the root reports the full count too.
   const announcementCountByCommunity = new Map<string, number>();
-  for (const group of validGroups) {
-    if (!group.isAnnouncement || !group.communityName) continue;
+  for (const [communityName, announcement] of buildAnnouncementByCommunity(
+    validGroups,
+  )) {
     announcementCountByCommunity.set(
-      group.communityName,
-      Math.max(
-        announcementCountByCommunity.get(group.communityName) ?? 0,
-        group.participantCount,
-      ),
+      communityName,
+      announcement.participantCount,
     );
   }
   for (const group of validGroups) {

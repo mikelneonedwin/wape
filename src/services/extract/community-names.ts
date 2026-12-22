@@ -1,9 +1,5 @@
 import type { AppDatabase } from "../../db";
 
-export function timestampToMs(timestamp: number): number {
-  return timestamp > 1_000_000_000_000 ? timestamp : timestamp * 1000;
-}
-
 export interface CommunityGroupRow {
   jidRowId: number | null;
   subject: string | null;
@@ -162,4 +158,35 @@ export function resolveCommunityNameMaps(
   }
 
   return { rootMap, directParentMap, g3ParentMap };
+}
+
+/**
+ * The announcement-group row for each community: the group holding the
+ * full membership, so its participant count is the community's real size.
+ * When several announcement rows name the same community, the one with
+ * the largest count wins.
+ */
+export interface AnnouncementGroupLike {
+  communityName: string | null;
+  participantCount?: number;
+  isAnnouncement?: boolean;
+  groupType?: number;
+}
+
+export function buildAnnouncementByCommunity<T extends AnnouncementGroupLike>(
+  items: Iterable<T>,
+): Map<string, T> {
+  const byCommunity = new Map<string, T>();
+  for (const item of items) {
+    const isAnnouncement = item.isAnnouncement ?? item.groupType === 3;
+    if (!isAnnouncement || !item.communityName) continue;
+    const existing = byCommunity.get(item.communityName);
+    if (
+      !existing ||
+      (item.participantCount ?? 0) > (existing.participantCount ?? 0)
+    ) {
+      byCommunity.set(item.communityName, item);
+    }
+  }
+  return byCommunity;
 }

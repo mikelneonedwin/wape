@@ -8,7 +8,8 @@ import {
   normalizeGroupSearchText,
   searchOneoffGroups,
 } from "../../services/wape-store";
-import { handleOneoffGroupSearch, joinNameParts } from "../shared";
+import { joinNameParts } from "../shared";
+import { handleOneoffGroupSearch } from "../scan-flow";
 
 export function registerFind(program: Command): void {
   program

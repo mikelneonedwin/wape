@@ -18,7 +18,6 @@ import {
 } from "../room-manager";
 import { searchCheckbox } from "../prompt";
 import {
-  getAppConfig,
   getContactProvenance,
   getRoomById,
   getRooms,
@@ -31,15 +30,19 @@ import {
 } from "../../services/wape-store";
 import { handleChatExport, handleChatSearch } from "./chats";
 import {
+  addChatFilterOptions,
   collectRepeatable,
-  executeGroupExport,
-  handleOneoffGroupSearch,
   loadDb,
   loadDbAndGroups,
+  resolveDefaultCompareTargets,
   resolveOneoffBackupLabel,
-  scanSingleRoom,
   toSaveLinkSources,
 } from "../shared";
+import {
+  executeGroupExport,
+  handleOneoffGroupSearch,
+  scanSingleRoom,
+} from "../scan-flow";
 
 export function registerOneoff(program: Command): void {
   /**
@@ -354,39 +357,7 @@ export function registerOneoff(program: Command): void {
           // Resolve targets for comparison
           let resolvedTargets: { label: string; filePath: string }[] = [];
           if (!targets || targets.length === 0) {
-            const cfg = getAppConfig();
-            if (
-              cfg.defaultCompareRooms &&
-              cfg.defaultCompareRooms.length >= 2
-            ) {
-              resolvedTargets = cfg.defaultCompareRooms.map((t) =>
-                resolveTargetToList(t),
-              );
-            } else {
-              const allRooms = getRooms();
-              if (allRooms.length >= 2) {
-                resolvedTargets = allRooms.map((r) => {
-                  const listName = r.targetList
-                    ? normalizeListName(r.targetList)
-                    : r.id;
-                  return {
-                    label: `Room '${r.id}'`,
-                    filePath: listName,
-                  };
-                });
-              } else {
-                resolvedTargets = [
-                  {
-                    label: "Main List",
-                    filePath: "main",
-                  },
-                  {
-                    label: "Lock List",
-                    filePath: "lock",
-                  },
-                ];
-              }
-            }
+            resolvedTargets = resolveDefaultCompareTargets("roomsOrMainLock");
           } else if (targets.length === 1) {
             console.error(
               pc.red(
@@ -512,7 +483,7 @@ export function registerOneoff(program: Command): void {
       oneoffChatsCmd.outputHelp();
     });
 
-  oneoffChatsCmd
+  const oneoffExportCmd = oneoffChatsCmd
     .command("export [target]")
     .description(
       "Export formatted WhatsApp chat transcript from a one-off backup",
@@ -524,29 +495,9 @@ export function registerOneoff(program: Command): void {
     .option(
       "-b, --backup <path>",
       "Path to WhatsApp backup file (optional, auto-discovers if omitted)",
-    )
-    .option(
-      "--since <duration>",
-      "Filter messages since duration (e.g. 30m, 3d, 1w, 2h)",
-    )
-    .option(
-      "--from <dates...>",
-      "Filter messages starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
-    )
-    .option("--to <date>", "Filter messages up to date (YYYY-MM-DD)")
-    .option(
-      "--last-month",
-      "Filter messages to only those sent during last month",
-    )
-    .option("--room <id>", "Filter groups to only those in the specified room")
-    .option(
-      "--group-search <query>",
-      "Filter groups matching the search query by name",
-    )
-    .option(
-      "--fuzzy",
-      "Enable fuzzy/partial matching on target name or phone number",
-    )
+    );
+  addChatFilterOptions(oneoffExportCmd, "messageExport");
+  oneoffExportCmd
     .option(
       "--target <target>",
       "Chat target to include in a transcript export (repeatable)",
@@ -561,7 +512,7 @@ export function registerOneoff(program: Command): void {
     )
     .action(handleChatExport);
 
-  oneoffChatsCmd
+  const oneoffSearchCmd = oneoffChatsCmd
     .command("search <query>")
     .description(
       "Search for messages across WhatsApp groups and chats from a one-off backup",
@@ -573,20 +524,9 @@ export function registerOneoff(program: Command): void {
     .option(
       "-b, --backup <path>",
       "Path to WhatsApp backup file (optional, auto-discovers if omitted)",
-    )
-    .option(
-      "--since <duration>",
-      "Filter messages since duration (e.g. 30m, 3d, 1w, 2h)",
-    )
-    .option(
-      "--from <dates...>",
-      "Filter messages starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
-    )
-    .option("--to <date>", "Filter messages up to date (YYYY-MM-DD)")
-    .option(
-      "--last-month",
-      "Filter messages to only those sent during last month",
-    )
+    );
+  addChatFilterOptions(oneoffSearchCmd, "messageSearch");
+  oneoffSearchCmd
     .option(
       "-l, --limit <number>",
       "Limit the number of search results returned",
@@ -597,7 +537,7 @@ export function registerOneoff(program: Command): void {
     )
     .action(handleChatSearch);
 
-  oneoffCmd
+  const oneoffChatsExportCmd = oneoffCmd
     .command("chats-export [target]", { hidden: true })
     .requiredOption(
       "-k, --key <key>",
@@ -606,29 +546,9 @@ export function registerOneoff(program: Command): void {
     .option(
       "-b, --backup <path>",
       "Path to WhatsApp backup file (optional, auto-discovers if omitted)",
-    )
-    .option(
-      "--since <duration>",
-      "Filter messages since duration (e.g. 30m, 3d, 1w, 2h)",
-    )
-    .option(
-      "--from <dates...>",
-      "Filter messages starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
-    )
-    .option("--to <date>", "Filter messages up to date (YYYY-MM-DD)")
-    .option(
-      "--last-month",
-      "Filter messages to only those sent during last month",
-    )
-    .option("--room <id>", "Filter groups to only those in the specified room")
-    .option(
-      "--group-search <query>",
-      "Filter groups matching the search query by name",
-    )
-    .option(
-      "--fuzzy",
-      "Enable fuzzy/partial matching on target name or phone number",
-    )
+    );
+  addChatFilterOptions(oneoffChatsExportCmd, "messageExport");
+  oneoffChatsExportCmd
     .option(
       "--target <target>",
       "Chat target to include in a transcript export (repeatable)",
@@ -643,7 +563,7 @@ export function registerOneoff(program: Command): void {
     )
     .action(handleChatExport);
 
-  oneoffCmd
+  const oneoffChatsSearchCmd = oneoffCmd
     .command("chats-search <query>", { hidden: true })
     .requiredOption(
       "-k, --key <key>",
@@ -652,20 +572,9 @@ export function registerOneoff(program: Command): void {
     .option(
       "-b, --backup <path>",
       "Path to WhatsApp backup file (optional, auto-discovers if omitted)",
-    )
-    .option(
-      "--since <duration>",
-      "Filter messages since duration (e.g. 30m, 3d, 1w, 2h)",
-    )
-    .option(
-      "--from <dates...>",
-      "Filter messages starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
-    )
-    .option("--to <date>", "Filter messages up to date (YYYY-MM-DD)")
-    .option(
-      "--last-month",
-      "Filter messages to only those sent during last month",
-    )
+    );
+  addChatFilterOptions(oneoffChatsSearchCmd, "messageSearch");
+  oneoffChatsSearchCmd
     .option(
       "-l, --limit <number>",
       "Limit the number of search results returned",

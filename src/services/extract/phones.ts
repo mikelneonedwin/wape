@@ -1,6 +1,6 @@
 import type { AppDatabase } from "../../db";
 import { normalizeNigerianPhoneNumber } from "../phone";
-import { timestampToMs } from "./internal";
+import { timestampToMs } from "./time";
 
 export interface GroupProvenanceExtraction {
   uniqueNigerianNumbers: Set<string>;

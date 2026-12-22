@@ -15,7 +15,7 @@ import {
   handlePrint,
   handleStats,
   handleUnpatch,
-} from "./root-ops";
+} from "./target-ops";
 
 /**
  * Lists Handler & Command

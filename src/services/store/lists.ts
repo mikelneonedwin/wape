@@ -14,7 +14,7 @@ import {
   insertMissingContacts,
   insertRowsBatched,
   loadListContactIdSet,
-} from "./internal";
+} from "./batched-writes";
 
 /**
  * List Management API
@@ -125,13 +125,13 @@ export function saveContactsToList(
     const sortedContactIds = Array.from(contactIdByPhone.values()).sort(
       (a, b) => a - b,
     );
-    insertRowsBatched(
+    insertRowsBatched({
       db,
-      "list_contacts",
-      "list_id, contact_id",
-      sortedContactIds.map((contactId) => [list.id, contactId]),
-      true,
-    );
+      table: "list_contacts",
+      columns: "list_id, contact_id",
+      rows: sortedContactIds.map((contactId) => [list.id, contactId]),
+      ignoreConflicts: true,
+    });
 
     db.run(`UPDATE lists SET updated_at = ? WHERE id = ?`, [now, list.id]);
   })();
@@ -168,13 +168,13 @@ export function addContactsToList(
     const missingContactIds = sortedContactIds.filter(
       (id) => !existingListIds.has(id),
     );
-    insertRowsBatched(
+    insertRowsBatched({
       db,
-      "list_contacts",
-      "list_id, contact_id",
-      missingContactIds.map((contactId) => [list.id, contactId]),
-      true,
-    );
+      table: "list_contacts",
+      columns: "list_id, contact_id",
+      rows: missingContactIds.map((contactId) => [list.id, contactId]),
+      ignoreConflicts: true,
+    });
 
     const afterRow = db
       .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)
@@ -318,7 +318,13 @@ export function removeContactsFromList(
         tempRows.push([normalized]);
       }
     }
-    insertRowsBatched(db, "temp_rem_contacts", "phone", tempRows, true);
+    insertRowsBatched({
+      db,
+      table: "temp_rem_contacts",
+      columns: "phone",
+      rows: tempRows,
+      ignoreConflicts: true,
+    });
 
     const beforeRow = db
       .query(`SELECT COUNT(*) as cnt FROM list_contacts WHERE list_id = ?`)

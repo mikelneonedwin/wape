@@ -2,13 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { hostname, homedir, platform } from "node:os";
 import { sep } from "node:path";
-import {
-  getAppConfig,
-  getWapeConfigFile,
-  getWapeDb,
-  getWapeDir,
-  getWapeListsDir,
-} from "../wape-store";
+import { getAppConfig, getWapeConfigFile, getWapeDir } from "../store/config";
+import { getWapeDb, getWapeListsDir } from "../store/db";
 import {
   SYNC_PROTOCOL_VERSION,
   type SyncConfigSnapshot,

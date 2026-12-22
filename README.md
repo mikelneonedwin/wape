@@ -549,3 +549,7 @@ Directory structure:
 - `wape.db`: Embedded SQLite database containing all contact indexes, list memberships, room definitions, group mappings, provenance relations, saved links, comparisons, and monitored contacts.
 - `config.json`: Global environment configuration (decryption key, backup path, and default comparison rooms).
 - `lists/`: Plain-text contact lists exported or imported by rooms and custom list commands.
+
+## License
+
+wape is MIT licensed. See [LICENSE](LICENSE) for the full text.

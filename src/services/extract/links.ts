@@ -1,6 +1,6 @@
 import type { AppDatabase } from "../../db";
 import { parseDateRange, type ExportFilterOptions } from "../chat-exporter";
-import { timestampToMs } from "./internal";
+import { timestampToMs } from "./time";
 
 /**
  * Normalizes and cleans a WhatsApp group invite link, stripping any search parameters.

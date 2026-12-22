@@ -14,7 +14,12 @@ import {
   getSavedLinksFile,
   saveLinks,
 } from "../../services/wape-store";
-import { loadDb, loadDbAndGroups, toSaveLinkSources } from "../shared";
+import {
+  addChatFilterOptions,
+  loadDb,
+  loadDbAndGroups,
+  toSaveLinkSources,
+} from "../shared";
 
 /**
  * WhatsApp Group Invite Links Handlers & Command
@@ -305,23 +310,15 @@ export function registerLinks(program: Command): void {
     .option("-c, --copy", "Copy the matching links to the clipboard")
     .action(handleExtractLinks);
 
-  linksCmd
+  const linksHistoryCmd = linksCmd
     .command("history")
     .alias("search")
     .alias("list")
     .description(
       "Filter through and print WhatsApp group invite links from storage",
-    )
-    .option(
-      "--since <duration>",
-      "Filter links saved since duration (e.g. 30m, 3d, 1w, 2h)",
-    )
-    .option(
-      "--from <dates...>",
-      "Filter links saved starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
-    )
-    .option("--to <date>", "Filter links saved up to date (YYYY-MM-DD)")
-    .option("--last-month", "Filter links saved during last month")
+    );
+  addChatFilterOptions(linksHistoryCmd, "savedLinks");
+  linksHistoryCmd
     .option(
       "--last <number>",
       "Limit to the last N most recently saved links (e.g. --last 20, --last 40)",

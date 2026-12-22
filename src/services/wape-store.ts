@@ -6,4 +6,5 @@ export * from "./store/links";
 export * from "./store/lists";
 export * from "./store/novelty";
 export * from "./store/provenance";
+export * from "./store/provenance-search";
 export * from "./store/rooms";

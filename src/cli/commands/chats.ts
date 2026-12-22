@@ -16,7 +16,7 @@ import { formatGroupLabel } from "../room-manager";
 import { select } from "../prompt";
 import { getRoomById } from "../../services/wape-store";
 import { handleSavedLinks } from "./links";
-import { collectRepeatable, loadDb } from "../shared";
+import { addChatFilterOptions, collectRepeatable, loadDb } from "../shared";
 
 interface ChatExportCommandOptions extends ExportFilterOptions {
   room?: string;
@@ -353,33 +353,13 @@ export function registerChats(program: Command): void {
       "Export formatted WhatsApp chat transcripts or search messages",
     );
 
-  chatsCmd
+  const chatsExportCmd = chatsCmd
     .command("export [target]")
     .description(
       "Export formatted WhatsApp chat transcript for a contact phone number, group, or username",
-    )
-    .option(
-      "--since <duration>",
-      "Filter messages since duration (e.g. 30m, 3d, 1w, 2h)",
-    )
-    .option(
-      "--from <dates...>",
-      "Filter messages starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
-    )
-    .option("--to <date>", "Filter messages up to date (YYYY-MM-DD)")
-    .option(
-      "--last-month",
-      "Filter messages to only those sent during last month",
-    )
-    .option("--room <id>", "Filter groups to only those in the specified room")
-    .option(
-      "--group-search <query>",
-      "Filter groups matching the search query by name",
-    )
-    .option(
-      "--fuzzy",
-      "Enable fuzzy/partial matching on target name or phone number",
-    )
+    );
+  addChatFilterOptions(chatsExportCmd, "messageExport");
+  chatsExportCmd
     .option(
       "--target <target>",
       "Chat target to include in a transcript export (repeatable)",
@@ -399,19 +379,11 @@ export function registerChats(program: Command): void {
     .option("-k, --key <key>", "Decryption key for encrypted backups")
     .action(handleChatExport);
 
-  chatsCmd
+  const chatsLinksCmd = chatsCmd
     .command("links")
-    .description("Alias for 'wape links history'")
-    .option(
-      "--since <duration>",
-      "Filter links saved since duration (e.g. 30m, 3d, 1w, 2h)",
-    )
-    .option(
-      "--from <dates...>",
-      "Filter links saved starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
-    )
-    .option("--to <date>", "Filter links saved up to date (YYYY-MM-DD)")
-    .option("--last-month", "Filter links saved during last month")
+    .description("Alias for 'wape links history'");
+  addChatFilterOptions(chatsLinksCmd, "savedLinks");
+  chatsLinksCmd
     .option(
       "--last <number>",
       "Limit to the last N most recently saved links (e.g. --last 20, --last 40)",
@@ -427,24 +399,13 @@ export function registerChats(program: Command): void {
     .option("-c, --copy", "Copy the matching links to the clipboard")
     .action(handleSavedLinks);
 
-  chatsCmd
+  const chatsSearchCmd = chatsCmd
     .command("search <query>")
     .description(
       "Search for messages across WhatsApp groups and chats (e.g. finding group invite links or keywords)",
-    )
-    .option(
-      "--since <duration>",
-      "Filter messages since duration (e.g. 30m, 3d, 1w, 2h)",
-    )
-    .option(
-      "--from <dates...>",
-      "Filter messages starting from date (YYYY-MM-DD), e.g. --from 2020-10-01 to 2020-10-30",
-    )
-    .option("--to <date>", "Filter messages up to date (YYYY-MM-DD)")
-    .option(
-      "--last-month",
-      "Filter messages to only those sent during last month",
-    )
+    );
+  addChatFilterOptions(chatsSearchCmd, "messageSearch");
+  chatsSearchCmd
     .option(
       "-l, --limit <number>",
       "Limit the number of search results returned",

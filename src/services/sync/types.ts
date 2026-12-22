@@ -1,4 +1,4 @@
-import { type AppConfig } from "../wape-store";
+import type { AppConfig } from "../store/config";
 
 export const SYNC_PROTOCOL_VERSION = 3;
 
