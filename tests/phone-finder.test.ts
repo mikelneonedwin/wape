@@ -717,10 +717,9 @@ describe("rank phone picker ladder", () => {
 
   it("numbers groups with their row in the printed table, not their picker position", () => {
     const stripAnsi = (value: string) =>
-      value.replace(
-        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
-        "",
-      );
+      value
+        .replace(/\\u001b\[[0-9;]*m/g, "")
+        .replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"), "");
     const ranks = [
       makeRank("High Group", 9.2, 30),
       makeRank("Low Group", 1.1, 30),
@@ -740,10 +739,9 @@ describe("rank phone picker ladder", () => {
 
   it("puts the group tenure right after the picker number", () => {
     const stripAnsi = (value: string) =>
-      value.replace(
-        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
-        "",
-      );
+      value
+        .replace(/\\u001b\[[0-9;]*m/g, "")
+        .replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"), "");
     expect(
       stripAnsi(formatRankChoiceLabel(makeRank("Old Group", 6.9, 30), 0, 30)),
     ).toContain("#1 30d Old Group");
@@ -765,10 +763,9 @@ describe("rank phone picker ladder", () => {
     expect(getScoreDisplayColor(9.5, { provisional: true })).toBe("dim");
 
     const stripAnsi = (value: string) =>
-      value.replace(
-        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
-        "",
-      );
+      value
+        .replace(/\\u001b\[[0-9;]*m/g, "")
+        .replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"), "");
     const label = stripAnsi(
       formatRankChoiceLabel(makeRank("Low Group", 1.1, 30), 0, 30),
     );
@@ -780,10 +777,9 @@ describe("rank phone picker ladder", () => {
 
   it("flags asterisked groups as provisional in the picker label", () => {
     const stripAnsi = (value: string) =>
-      value.replace(
-        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
-        "",
-      );
+      value
+        .replace(/\\u001b\[[0-9;]*m/g, "")
+        .replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"), "");
 
     const provisional = stripAnsi(
       formatRankChoiceLabel(makeRank("New Group", 6.9, 3), 0, 30),
@@ -801,10 +797,9 @@ describe("rank phone picker ladder", () => {
 
   it("disables groups an earlier pass already located in the picker", () => {
     const stripAnsi = (value: string) =>
-      value.replace(
-        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
-        "",
-      );
+      value
+        .replace(/\\u001b\[[0-9;]*m/g, "")
+        .replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"), "");
     const choices = buildRankPickerChoices({
       ranks: [
         makeRank("Fresh Group", 2, 30, 1),
@@ -906,7 +901,12 @@ describe("rank phone picker ladder", () => {
     } finally {
       console.log = originalLog;
     }
-    return { presses, logs: logs.join("\n") };
+    return {
+      presses,
+      logs: logs
+        .join("\n")
+        .replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"), ""),
+    };
   };
 
   it("ends the pass after ten distinct groups are highlighted", async () => {

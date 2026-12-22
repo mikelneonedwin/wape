@@ -1,3 +1,4 @@
+import { isAnnouncementGroupLike } from "../services/extract/community-names";
 import pc from "picocolors";
 import {
   collapseCommunityGroups,
@@ -144,7 +145,7 @@ export async function unignoreGroupsInteractive(
     const typeRank = (g?: GroupSummary) => {
       if (!g) return 4;
       if (g.isCommunityRoot ?? g.groupType === 1) return 1;
-      if (g.isAnnouncement ?? g.groupType === 3) return 2;
+      if (isAnnouncementGroupLike(g)) return 2;
       if (g.isSubgroup ?? (g.groupType === 2 || g.groupType === 6)) return 3;
       return 4;
     };
