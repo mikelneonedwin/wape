@@ -4278,10 +4278,9 @@ describe("Chat Exporter & Search Service", () => {
       strictAcceptanceScore,
     });
     const stripAnsi = (value: string) =>
-      value.replace(
-        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
-        "",
-      );
+      value
+        .replace(/\\u001b\[[0-9;]*m/g, "")
+        .replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"), "");
 
     try {
       const olderContacts = makeRank("OlderContacts", 8, 2);
@@ -4383,10 +4382,9 @@ describe("Chat Exporter & Search Service", () => {
       isExited,
     });
     const stripAnsi = (value: string) =>
-      value.replace(
-        new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"),
-        "",
-      );
+      value
+        .replace(/\\u001b\[[0-9;]*m/g, "")
+        .replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g"), "");
 
     const active = makeRank("Active Group", 2.1);
     const exited = makeRank("Exited Group", 9.8, true);

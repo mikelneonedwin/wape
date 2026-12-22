@@ -17,3 +17,6 @@ jobs:
       - run: bunx eslint .
       - run: bunx prettier --check .
       - run: bun test
+        env:
+          FORCE_COLOR: "0"
+          NO_COLOR: "1"

@@ -49,7 +49,10 @@ export function discoverMsgstoreBackups(): string[] {
   const candidateDirs = [join(homedir(), "Downloads"), homedir(), getWapeDir()];
 
   const pattern = /m[sg]?gstore.*db.*crypt.*/i;
-  const discoveredMap = new Map<string, { path: string; timestamp: number }>();
+  const discoveredMap = new Map<
+    string,
+    { path: string; timestamp: number; mtimeMs: number }
+  >();
 
   for (const dir of candidateDirs) {
     if (!existsSync(dir)) continue;
@@ -71,7 +74,11 @@ export function discoverMsgstoreBackups(): string[] {
                 stats.birthtimeMs && stats.birthtimeMs > 0
                   ? stats.birthtimeMs
                   : Math.max(stats.mtimeMs || 0, stats.ctimeMs || 0);
-              discoveredMap.set(fullPath, { path: fullPath, timestamp });
+              discoveredMap.set(fullPath, {
+                path: fullPath,
+                timestamp,
+                mtimeMs: stats.mtimeMs || 0,
+              });
             }
           } catch (_err) {
             // Ignore unreadable candidate file
@@ -83,9 +90,11 @@ export function discoverMsgstoreBackups(): string[] {
     }
   }
 
-  // Sort descending by timestamp: newest date landed on drive first
+  // Sort descending by timestamp: newest date landed on drive first.
+  // Birth times can tie at filesystem granularity, so fall back to the
+  // modification time, which the newer file also wins.
   const sorted = Array.from(discoveredMap.values()).sort(
-    (a, b) => b.timestamp - a.timestamp,
+    (a, b) => b.timestamp - a.timestamp || b.mtimeMs - a.mtimeMs,
   );
 
   return sorted.map((item) => item.path);
