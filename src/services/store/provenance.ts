@@ -19,13 +19,14 @@ export interface RecordProvenanceGroupItem {
   jid: string;
   subject: string;
   communityName: string | null;
+  groupType?: number | null;
   phones: string[];
   participantCount?: number | null;
   /** Normalized phone -> earliest join timestamp (ms) in this group. */
   phoneFirstSeenMs?: Map<string, number> | Record<string, number>;
 }
 
-const GROUP_UPSERT_SQL = `INSERT INTO groups (source_id, jid, subject, community_name, participant_count, participant_count_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(source_id, jid) DO UPDATE SET subject = excluded.subject, community_name = excluded.community_name, participant_count = COALESCE(excluded.participant_count, groups.participant_count), participant_count_at = CASE WHEN excluded.participant_count IS NOT NULL THEN excluded.participant_count_at ELSE groups.participant_count_at END`;
+const GROUP_UPSERT_SQL = `INSERT INTO groups (source_id, jid, subject, community_name, group_type, participant_count, participant_count_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(source_id, jid) DO UPDATE SET subject = excluded.subject, community_name = excluded.community_name, group_type = COALESCE(excluded.group_type, groups.group_type), participant_count = COALESCE(excluded.participant_count, groups.participant_count), participant_count_at = CASE WHEN excluded.participant_count IS NOT NULL THEN excluded.participant_count_at ELSE groups.participant_count_at END`;
 
 function getPhoneFirstSeenMs(
   firstSeen: Map<string, number> | Record<string, number> | undefined,
@@ -301,6 +302,7 @@ function upsertGroupsByJid(
     jid: string;
     subject: string;
     communityName: string | null;
+    groupType?: number | null;
     participantCount?: number | null;
   }[],
   now: number,
@@ -318,6 +320,7 @@ function upsertGroupsByJid(
       group.jid,
       group.subject,
       group.communityName ?? null,
+      group.groupType ?? null,
       participantCount,
       participantCount !== null ? now : null,
     );
@@ -425,6 +428,7 @@ export interface BatchRoomScanProvenanceItem {
   jid: string;
   subject: string;
   communityName: string | null;
+  groupType?: number | null;
   phones: string[];
   participantCount?: number | null;
   /** Normalized phone -> earliest join timestamp (ms) in this group. */
