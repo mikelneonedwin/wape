@@ -44,7 +44,6 @@ export interface RoomRankIgnore {
 export interface ContactProvenanceSource {
   sourceType: string;
   sourceLabel: string;
-  ownerPhone: string | null;
   scannedAt: number;
   groups: Array<{
     jid: string;
@@ -61,7 +60,6 @@ export interface ContactProvenanceGroup {
   sources: Array<{
     sourceType: string;
     sourceLabel: string;
-    ownerPhone: string | null;
     scannedAt: number;
   }>;
 }

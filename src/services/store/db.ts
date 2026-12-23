@@ -79,8 +79,6 @@ function initWapeDbSchema(db: Database): void {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       type TEXT NOT NULL,
       label TEXT NOT NULL,
-      owner_phone TEXT,
-      owner_lid TEXT,
       scanned_at INTEGER NOT NULL
     );
 
@@ -226,19 +224,6 @@ function initWapeDbSchema(db: Database): void {
   }
   if (!groupsColNames.has("group_type")) {
     db.run(`ALTER TABLE groups ADD COLUMN group_type INTEGER`);
-  }
-
-  // The owner's WhatsApp LID sits next to owner_phone on each source. The
-  // pair is the fingerprint that ties later backups from the same account
-  // to the label chosen for the first one, even when only one half of the
-  // pair is detectable in a given backup. Sources recorded before this
-  // column existed simply carry a null LID until their next scan.
-  const sourcesCols = db.query(`PRAGMA table_info(sources)`).all() as {
-    name: string;
-  }[];
-  const sourcesColNames = new Set(sourcesCols.map((c) => c.name));
-  if (!sourcesColNames.has("owner_lid")) {
-    db.run(`ALTER TABLE sources ADD COLUMN owner_lid TEXT`);
   }
 
   // Each monitor can be limited to several rooms. Older databases kept a

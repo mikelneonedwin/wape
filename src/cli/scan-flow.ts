@@ -16,7 +16,7 @@ import {
 } from "../services/monitor";
 import { formatGroupLabel } from "./room-manager";
 import { input, select } from "./prompt";
-import { joinNameParts } from "./shared";
+import { defaultSourceLabel, joinNameParts } from "./shared";
 import {
   getAllKnownLists,
   getLastAdhocScanFile,
@@ -97,10 +97,6 @@ function printMonitorAlerts(
   log("");
 }
 
-function defaultSourceLabel(scanType?: string): string {
-  return scanType === "oneoff" ? "One-off Backup" : "Primary Backup";
-}
-
 function missingGroupsBadge(
   resolved:
     { resolvedItems?: { isMissing?: boolean; subject: string }[] } | undefined,
@@ -153,8 +149,6 @@ export async function executeGroupExport(
     roomContext?: Room | null;
     scanType?: "primary" | "oneoff";
     sourceLabel?: string;
-    ownerPhone?: string | null;
-    ownerLid?: string | null;
     allGroups?: GroupSummary[];
     stdout?: boolean;
   },
@@ -325,8 +319,6 @@ export async function executeGroupExport(
     recordScanProvenance({
       type: options?.scanType ?? "primary",
       label: options?.sourceLabel ?? defaultSourceLabel(options?.scanType),
-      ownerPhone: options?.ownerPhone ?? null,
-      ownerLid: options?.ownerLid ?? null,
       groups: provenanceGroups,
     });
   } catch (_err) {
@@ -349,8 +341,6 @@ export async function scanMultipleRooms(
   opts?: {
     scanType?: "primary" | "oneoff";
     sourceLabel?: string;
-    ownerPhone?: string | null;
-    ownerLid?: string | null;
   },
 ) {
   if (rooms.length === 0) return;
@@ -413,8 +403,6 @@ export async function scanMultipleRooms(
   const syncResults = syncRoomsBatchToStore({
     scanType: opts?.scanType ?? "primary",
     sourceLabel: opts?.sourceLabel ?? defaultSourceLabel(opts?.scanType),
-    ownerPhone: opts?.ownerPhone ?? null,
-    ownerLid: opts?.ownerLid ?? null,
     rooms: roomItems,
     provenanceGroups,
   });
@@ -472,8 +460,6 @@ export async function scanSingleRoom(
     targetList?: string;
     scanType?: "primary" | "oneoff";
     sourceLabel?: string;
-    ownerPhone?: string | null;
-    ownerLid?: string | null;
     stdout?: boolean;
   },
 ) {
@@ -506,8 +492,6 @@ export async function scanSingleRoom(
     roomContext: room,
     scanType: opts?.scanType ?? "primary",
     sourceLabel: opts?.sourceLabel ?? defaultSourceLabel(opts?.scanType),
-    ownerPhone: opts?.ownerPhone ?? null,
-    ownerLid: opts?.ownerLid ?? null,
     allGroups: groups,
     stdout: opts?.stdout,
   });
@@ -570,11 +554,8 @@ export function handleOneoffGroupSearch(
         ? ` ${pc.dim(`(${row.memberCount.toLocaleString()} members)`)}`
         : "";
 
-    const ownerStr = row.ownerPhone
-      ? ` • Owner: ${formatPhoneNumber(row.ownerPhone)}`
-      : "";
     const labelsStr = row.labels.length > 0 ? row.labels.join(", ") : "Unknown";
-    const sourceInfo = ` ${pc.magenta(`(One-off: ${labelsStr}${ownerStr})`)}`;
+    const sourceInfo = ` ${pc.magenta(`(One-off: ${labelsStr})`)}`;
 
     const jidKey = row.jid.toLowerCase();
     const matchedRooms = roomByJid.get(jidKey);

@@ -124,13 +124,11 @@ export function createSyncSnapshot(): SyncSnapshot {
 
   const sources = db
     .query(
-      `SELECT type, label, owner_phone, owner_lid, scanned_at FROM sources ORDER BY type ASC, label ASC`,
+      `SELECT type, label, scanned_at FROM sources ORDER BY type ASC, label ASC`,
     )
     .all() as {
     type: string;
     label: string;
-    owner_phone: string | null;
-    owner_lid: string | null;
     scanned_at: number;
   }[];
 
@@ -297,8 +295,6 @@ export function createSyncSnapshot(): SyncSnapshot {
       sources: sources.map((row) => ({
         type: row.type,
         label: row.label,
-        ownerPhone: row.owner_phone,
-        ownerLid: row.owner_lid,
         scannedAt: row.scanned_at,
       })),
       groups: groups.map((row) => ({

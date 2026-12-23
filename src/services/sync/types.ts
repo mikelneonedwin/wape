@@ -22,9 +22,6 @@ export interface SyncListContactRecord {
 export interface SyncSourceRecord {
   type: string;
   label: string;
-  ownerPhone: string | null;
-  // Optional so snapshots from older peers without the column still merge.
-  ownerLid?: string | null;
   scannedAt: number;
 }
 

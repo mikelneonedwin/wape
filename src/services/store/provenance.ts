@@ -1,8 +1,4 @@
-import {
-  normalizeNigerianPhoneNumber,
-  normalizeOwnerPhoneNumber,
-  normalizeWhatsAppOwnerLid,
-} from "../phone";
+import { normalizeNigerianPhoneNumber } from "../phone";
 import { getWapeDb } from "./db";
 import {
   getContactIdsByPhone,
@@ -163,130 +159,35 @@ export function sanitizeParticipantCount(
     : null;
 }
 
-function storedOwnerPhone(value: string | null | undefined): string | null {
-  // Stored verbatim, as sources always were: displays format the value at
-  // print time. Matching tolerates the different recorded spellings of the
-  // same number instead (see ownerPhoneMatchCandidates).
-  const trimmed = value?.trim() ?? "";
-  return trimmed ? trimmed : null;
-}
-
-function ownerPhoneMatchCandidates(value: string | null | undefined): string[] {
-  const trimmed = storedOwnerPhone(value);
-  if (!trimmed) return [];
-  const normalized = normalizeOwnerPhoneNumber(trimmed) ?? trimmed;
-  const digits = normalized.replace(/\D/g, "");
-  const candidates = new Set<string>([trimmed, normalized, digits]);
-  if (digits.length === 13 && digits.startsWith("234")) {
-    candidates.add(`0${digits.slice(3)}`);
-    candidates.add(digits.slice(3));
-  } else if (digits.length === 11 && digits.startsWith("0")) {
-    candidates.add(`234${digits.slice(1)}`);
-    candidates.add(digits.slice(1));
-  }
-  return [...candidates];
-}
-
-function normalizeStoredOwnerLid(
-  value: string | null | undefined,
-): string | null {
-  return normalizeWhatsAppOwnerLid(value);
-}
-
-/**
- * Finds the label previously chosen for one-off backups taken from the same
- * WhatsApp account, matched on the owner identity recorded inside those
- * backups (owner phone or LID), never on the decryption key, which changes
- * with every backup. Matching on either identifier means a backup still
- * resolves after the owner changes phone numbers, as long as the LID was
- * recorded, and a LID-only backup resolves against a source recorded with
- * only a phone number once that source has been rescanned. The LID is the
- * account-bound identifier, so it takes precedence over the phone when the
- * two point at different labels, and a phone match whose stored LID
- * contradicts the detected LID does not count, which keeps a recycled phone
- * number from resolving to its previous owner. The generic fallback label
- * is never returned, since reusing it would hide a real label recorded
- * earlier for the same owner.
- */
-export function findKnownOneoffLabel(options: {
-  ownerPhone?: string | null;
-  ownerLid?: string | null;
-}): string | null {
-  const phoneCandidates = ownerPhoneMatchCandidates(options.ownerPhone);
-  const ownerLid = normalizeStoredOwnerLid(options.ownerLid);
-  if (phoneCandidates.length === 0 && !ownerLid) return null;
-
-  const db = getWapeDb();
-  const clauses: string[] = [];
-  const params: string[] = [];
-  if (phoneCandidates.length > 0) {
-    clauses.push(
-      `owner_phone IN (${phoneCandidates.map(() => "?").join(", ")})`,
-    );
-    params.push(...phoneCandidates);
-  }
-  if (ownerLid) {
-    clauses.push("owner_lid = ?");
-    params.push(ownerLid);
-  }
-
-  let lidGuard = "";
-  const orderBy = ownerLid
-    ? `CASE WHEN owner_lid = ? THEN 0 ELSE 1 END, scanned_at DESC`
-    : `scanned_at DESC`;
-  if (ownerLid) {
-    lidGuard = `AND (owner_lid IS NULL OR owner_lid = ?)`;
-    params.push(ownerLid);
-  }
-  const orderParams = ownerLid ? [ownerLid] : [];
-
-  const row = db
-    .query(
-      `SELECT label FROM sources
-       WHERE type = 'oneoff'
-         AND label <> 'One-off Backup'
-         AND (${clauses.join(" OR ")})
-         ${lidGuard}
-       ORDER BY ${orderBy}
-       LIMIT 1`,
-    )
-    .get(...params, ...orderParams) as { label: string } | null;
-  const label = row?.label?.trim();
-  return label ? label : null;
-}
-
 /**
  * Finds the source row for a scan type and label, creating it on first
- * sight and refreshing its scan time and owner identity either way.
+ * sight and refreshing its scan time either way.
  */
 function upsertSource(
   db: ReturnType<typeof getWapeDb>,
   options: {
     type: "primary" | "oneoff";
     label: string;
-    ownerPhone?: string | null;
-    ownerLid?: string | null;
     now: number;
   },
 ): number {
-  const ownerPhone = storedOwnerPhone(options.ownerPhone);
-  const ownerLid = normalizeStoredOwnerLid(options.ownerLid);
   const existingSource = db
     .query(`SELECT id FROM sources WHERE type = ? AND label = ?`)
     .get(options.type, options.label) as { id: number } | null;
 
   if (existingSource) {
-    db.run(
-      `UPDATE sources SET scanned_at = ?, owner_phone = COALESCE(?, owner_phone), owner_lid = COALESCE(?, owner_lid) WHERE id = ?`,
-      [options.now, ownerPhone, ownerLid, existingSource.id],
-    );
+    db.run(`UPDATE sources SET scanned_at = ? WHERE id = ?`, [
+      options.now,
+      existingSource.id,
+    ]);
     return existingSource.id;
   }
 
-  db.run(
-    `INSERT INTO sources (type, label, owner_phone, owner_lid, scanned_at) VALUES (?, ?, ?, ?, ?)`,
-    [options.type, options.label, ownerPhone, ownerLid, options.now],
-  );
+  db.run(`INSERT INTO sources (type, label, scanned_at) VALUES (?, ?, ?)`, [
+    options.type,
+    options.label,
+    options.now,
+  ]);
   return (db.query(`SELECT last_insert_rowid() as id`).get() as { id: number })
     .id;
 }
@@ -376,8 +277,6 @@ function stageContactGroupRows<K>(
 export function recordScanProvenance(options: {
   type: "primary" | "oneoff";
   label: string;
-  ownerPhone?: string | null;
-  ownerLid?: string | null;
   groups: RecordProvenanceGroupItem[];
 }): { sourceId: number } {
   const db = getWapeDb();
@@ -389,8 +288,6 @@ export function recordScanProvenance(options: {
     sourceId = upsertSource(db, {
       type: options.type,
       label: options.label,
-      ownerPhone: options.ownerPhone,
-      ownerLid: options.ownerLid,
       now,
     });
 
@@ -443,8 +340,6 @@ export interface BatchRoomScanResult {
 export function syncRoomsBatchToStore(options: {
   scanType: "primary" | "oneoff";
   sourceLabel: string;
-  ownerPhone?: string | null;
-  ownerLid?: string | null;
   rooms: BatchRoomScanItem[];
   provenanceGroups: BatchRoomScanProvenanceItem[];
 }): Map<string, BatchRoomScanResult> {
@@ -477,8 +372,6 @@ export function syncRoomsBatchToStore(options: {
     const sourceId = upsertSource(db, {
       type: options.scanType,
       label: options.sourceLabel,
-      ownerPhone: options.ownerPhone,
-      ownerLid: options.ownerLid,
       now,
     });
 

@@ -11,9 +11,10 @@ import {
   type Room,
 } from "../../services/wape-store";
 import {
+  defaultSourceLabel,
   printCliError,
   loadDbAndGroups,
-  resolveOneoffBackupLabel,
+  resolveOneoffLabel,
 } from "../shared";
 import { executeGroupExport, scanSingleRoom } from "../scan-flow";
 
@@ -82,21 +83,13 @@ export function registerScan(program: Command): void {
           }
 
           const isOneoff = Boolean(options?.key || options?.label);
-          let detectedOwner: string | null = null;
-          let detectedOwnerLid: string | null = null;
-          let backupLabel = "Primary Backup";
-          if (isOneoff) {
-            const resolved = await resolveOneoffBackupLabel({
-              db,
-              explicitLabel: options?.label,
-              promptIfUnknown: !options?.stdout,
-              log: (message) => out(message),
-            });
-            backupLabel = resolved.label;
-            detectedOwner = resolved.ownerPhone;
-            detectedOwnerLid = resolved.ownerLid;
-          }
           const scanType = isOneoff ? "oneoff" : "primary";
+          const backupLabel = isOneoff
+            ? await resolveOneoffLabel({
+                explicitLabel: options?.label,
+                promptIfUnknown: !options?.stdout,
+              })
+            : defaultSourceLabel(scanType);
           const targetListArg = options?.to ?? options?.targetList;
 
           const rooms = getRooms();
@@ -151,8 +144,6 @@ export function registerScan(program: Command): void {
               targetList: targetListArg,
               scanType,
               sourceLabel: backupLabel,
-              ownerPhone: detectedOwner,
-              ownerLid: detectedOwnerLid,
               stdout: options?.stdout,
             });
           } else {
@@ -204,8 +195,6 @@ export function registerScan(program: Command): void {
               forcedTargetList: forcedList,
               scanType,
               sourceLabel: backupLabel,
-              ownerPhone: detectedOwner,
-              ownerLid: detectedOwnerLid,
               allGroups: groups,
               stdout: options?.stdout,
             });

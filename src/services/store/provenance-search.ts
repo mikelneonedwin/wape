@@ -17,7 +17,6 @@ export interface OneoffSearchResultItem {
   subject: string;
   communityName: string | null;
   labels: string[];
-  ownerPhone: string | null;
   scannedAt: number;
   memberCount: number;
 }
@@ -71,7 +70,6 @@ export function searchOneoffGroups(
     subject: string;
     communityName: string | null;
     rawLabels: string | null;
-    ownerPhone: string | null;
     scannedAt: number;
   }
 
@@ -83,7 +81,6 @@ export function searchOneoffGroups(
       g.subject,
       g.community_name as communityName,
       GROUP_CONCAT(DISTINCT s.label) as rawLabels,
-      s.owner_phone as ownerPhone,
       MAX(s.scanned_at) as scannedAt
     FROM groups g
     JOIN sources s ON s.id = g.source_id
@@ -105,7 +102,6 @@ export function searchOneoffGroups(
       subject: r.subject,
       communityName: r.communityName,
       labels,
-      ownerPhone: r.ownerPhone,
       scannedAt: r.scannedAt,
       memberCount: 0,
     };
@@ -163,7 +159,6 @@ export function searchOneoffGroups(
 export interface GroupHistorySource {
   type: string;
   label: string;
-  ownerPhone: string | null;
   scannedAt: number;
   participantCount?: number | null;
   participantCountAt?: number | null;
@@ -211,7 +206,6 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
     participant_count_at: number | null;
     source_type: string;
     source_label: string;
-    owner_phone: string | null;
     scanned_at: number;
   }
 
@@ -227,7 +221,6 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
          g.participant_count_at,
          s.type AS source_type,
          s.label AS source_label,
-         s.owner_phone,
          s.scanned_at
        FROM groups g
        JOIN sources s ON s.id = g.source_id
@@ -350,7 +343,6 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
       item.sources.push({
         type: row.source_type,
         label: row.source_label,
-        ownerPhone: row.owner_phone,
         scannedAt: row.scanned_at,
         participantCount: rowParticipantCount,
         participantCountAt: rowParticipantCountAt,
@@ -362,7 +354,6 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
       );
       if (existing) {
         existing.scannedAt = Math.max(existing.scannedAt, row.scanned_at);
-        if (row.owner_phone) existing.ownerPhone = row.owner_phone;
         if (
           rowParticipantCount !== null &&
           (existing.participantCountAt === null ||
@@ -464,7 +455,6 @@ export function getContactProvenance(phone: string): ContactProvenance | null {
     source_id: number;
     source_type: string;
     source_label: string;
-    owner_phone: string | null;
     scanned_at: number;
     group_jid: string;
     group_subject: string;
@@ -477,7 +467,6 @@ export function getContactProvenance(phone: string): ContactProvenance | null {
          s.id as source_id,
          s.type as source_type,
          s.label as source_label,
-         s.owner_phone,
          s.scanned_at,
          g.jid as group_jid,
          g.subject as group_subject,
@@ -514,7 +503,6 @@ export function getContactProvenance(phone: string): ContactProvenance | null {
       g.sources.push({
         sourceType: r.source_type,
         sourceLabel: r.source_label,
-        ownerPhone: r.owner_phone,
         scannedAt: r.scanned_at,
       });
     }
@@ -525,7 +513,6 @@ export function getContactProvenance(phone: string): ContactProvenance | null {
       source = {
         sourceType: r.source_type,
         sourceLabel: r.source_label,
-        ownerPhone: r.owner_phone,
         scannedAt: r.scanned_at,
         groups: [],
       };

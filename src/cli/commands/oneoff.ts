@@ -35,7 +35,7 @@ import {
   loadDbAndGroups,
   resolveDefaultCompareTargets,
   resolveExplicitCompareTargets,
-  resolveOneoffBackupLabel,
+  resolveOneoffLabel,
   toSaveLinkSources,
 } from "../shared";
 import {
@@ -160,15 +160,10 @@ export function registerOneoff(program: Command): void {
             return;
           }
 
-          const resolved = await resolveOneoffBackupLabel({
-            db,
+          const backupLabel = await resolveOneoffLabel({
             explicitLabel: options?.label,
             promptIfUnknown: !options?.stdout,
-            log: (message) => out(message),
           });
-          const backupLabel = resolved.label;
-          const detectedOwner = resolved.ownerPhone;
-          const detectedOwnerLid = resolved.ownerLid;
 
           let forcedList: string | undefined;
           if (options?.targetList) {
@@ -199,9 +194,7 @@ export function registerOneoff(program: Command): void {
               lock: options?.lock,
               targetList: options?.targetList,
               scanType: "oneoff",
-              sourceLabel: backupLabel.trim(),
-              ownerPhone: detectedOwner,
-              ownerLid: detectedOwnerLid,
+              sourceLabel: backupLabel,
               stdout: options?.stdout,
             });
           } else {
@@ -211,9 +204,7 @@ export function registerOneoff(program: Command): void {
             await executeGroupExport(db, targetJids, selectedLabels, {
               forcedTargetList: forcedList,
               scanType: "oneoff",
-              sourceLabel: backupLabel.trim(),
-              ownerPhone: detectedOwner,
-              ownerLid: detectedOwnerLid,
+              sourceLabel: backupLabel,
               allGroups: groups,
               stdout: options?.stdout,
             });
@@ -334,15 +325,10 @@ export function registerOneoff(program: Command): void {
             return;
           }
 
-          const resolved = await resolveOneoffBackupLabel({
-            db,
+          const backupLabel = await resolveOneoffLabel({
             explicitLabel: options?.label,
             promptIfUnknown: true,
-            log: (message) => console.log(message),
           });
-          const backupLabel = resolved.label;
-          const detectedOwner = resolved.ownerPhone;
-          const detectedOwnerLid = resolved.ownerLid;
 
           let forcedList: string | undefined;
           if (options?.targetList) {
@@ -359,9 +345,7 @@ export function registerOneoff(program: Command): void {
           await executeGroupExport(db, targetJids, selectedLabels, {
             forcedTargetList: forcedList,
             scanType: "oneoff",
-            sourceLabel: backupLabel.trim(),
-            ownerPhone: detectedOwner,
-            ownerLid: detectedOwnerLid,
+            sourceLabel: backupLabel,
             allGroups: groups,
           });
 

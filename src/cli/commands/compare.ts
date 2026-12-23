@@ -28,7 +28,7 @@ import {
   printCliError,
   resolveDefaultCompareTargets,
   resolveExplicitCompareTargets,
-  resolveOneoffBackupLabel,
+  resolveOneoffLabel,
   toSaveLinkSources,
   type CompareTarget,
 } from "../shared";
@@ -265,18 +265,15 @@ export async function executeBundle(
   // 1. General room scan (scan all configured rooms in batch to update their lists)
   const allRooms = getRooms();
   if (allRooms.length > 0) {
-    // An ad-hoc backup records its room scan under its owner's one-off label
-    // (reused from an earlier scan of the same account when known) instead of
-    // silently landing in the primary source. Resolving inside this block
+    // An ad-hoc backup records its room scan under its one-off label instead
+    // of silently landing in the primary source. Resolving inside this block
     // keeps a bundle with no rooms from prompting for a label that would
     // never be stored.
     const isOneoff = Boolean(options?.key || options?.label);
-    const oneoffIdentity = isOneoff
-      ? await resolveOneoffBackupLabel({
-          db,
+    const oneoffLabel = isOneoff
+      ? await resolveOneoffLabel({
           explicitLabel: options?.label,
           promptIfUnknown: true,
-          log: (message) => console.log(message),
         })
       : null;
     console.log(
@@ -286,12 +283,10 @@ export async function executeBundle(
       db,
       groups,
       allRooms,
-      oneoffIdentity
+      oneoffLabel
         ? {
             scanType: "oneoff",
-            sourceLabel: oneoffIdentity.label,
-            ownerPhone: oneoffIdentity.ownerPhone,
-            ownerLid: oneoffIdentity.ownerLid,
+            sourceLabel: oneoffLabel,
           }
         : undefined,
     );

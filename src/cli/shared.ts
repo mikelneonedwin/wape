@@ -3,19 +3,10 @@ import type { Command } from "commander";
 import pc from "picocolors";
 import { getDatabase } from "../db";
 import { ensureDecryptedDatabase } from "../services/decryptor";
-import {
-  detectWhatsAppOwnerIdentity,
-  fetchAllGroups,
-} from "../services/extractor";
+import { fetchAllGroups } from "../services/extractor";
 import { resolveTargetToList } from "../services/file-manager";
-import { formatPhoneNumber } from "../services/phone";
 import { input } from "./prompt";
-import {
-  findKnownOneoffLabel,
-  getAppConfig,
-  getRooms,
-  type Room,
-} from "../services/wape-store";
+import { getAppConfig, getRooms, type Room } from "../services/wape-store";
 
 export const collectRepeatable = (
   value: string,
@@ -68,87 +59,32 @@ export async function loadDb(backupPath?: string, backupKey?: string) {
   return getDatabase(dbPath);
 }
 
-export function findKnownLabelForIdentity(identity: {
-  phone: string | null;
-  lid: string | null;
-}): string | null {
-  if (!identity.phone && !identity.lid) return null;
-  return findKnownOneoffLabel({
-    ownerPhone: identity.phone,
-    ownerLid: identity.lid,
-  });
+/** The provenance label a scan uses when the user names none. */
+export function defaultSourceLabel(scanType?: "primary" | "oneoff"): string {
+  return scanType === "oneoff" ? "One-off Backup" : "Primary Backup";
 }
 
 /**
- * Resolves the provenance label for a one-off backup from the owner identity
- * recorded inside the decrypted backup (owner phone and LID). The decryption
- * key is never part of the fingerprint, since it rotates with every backup.
- * An explicit label always wins. Otherwise, when an earlier scan recorded
- * this same owner, its label is reused so a later backup from the same
- * person is recognized without being asked again. Only a first-time owner
- * with no explicit label is prompted for, and only in an interactive
- * terminal. The returned identity is what gets stored on the source, which
- * is what makes the recognition possible next time.
+ * Resolves the provenance label for a one-off backup. An explicit label
+ * always wins. Otherwise an interactive terminal is prompted for one, and a
+ * non-interactive run falls back to the generic one-off label.
  */
-export async function resolveOneoffBackupLabel(options: {
-  db: ReturnType<typeof getDatabase>;
+export async function resolveOneoffLabel(options: {
   explicitLabel?: string;
   promptIfUnknown?: boolean;
-  log?: (message: string) => void;
-}): Promise<{
-  label: string;
-  ownerPhone: string | null;
-  ownerLid: string | null;
-}> {
-  const identity = await detectWhatsAppOwnerIdentity(options.db);
+}): Promise<string> {
   const explicitLabel = options.explicitLabel?.trim();
-  if (explicitLabel) {
-    return {
-      label: explicitLabel,
-      ownerPhone: identity.phone,
-      ownerLid: identity.lid,
-    };
-  }
-
-  const knownLabel = findKnownLabelForIdentity(identity);
-  if (knownLabel) {
-    const ownerText = identity.phone
-      ? formatPhoneNumber(identity.phone)
-      : `LID ${identity.lid}`;
-    options.log?.(
-      pc.dim(
-        `Identified this one-off backup as "${knownLabel}" (owner ${ownerText}) from a previous scan. Reusing that label.`,
-      ),
-    );
-    return {
-      label: knownLabel,
-      ownerPhone: identity.phone,
-      ownerLid: identity.lid,
-    };
-  }
+  if (explicitLabel) return explicitLabel;
 
   if (options.promptIfUnknown && process.stdout.isTTY) {
-    const ownerPromptText = identity.phone
-      ? ` (detected owner: ${formatPhoneNumber(identity.phone)})`
-      : identity.lid
-        ? ` (detected owner LID: ${identity.lid})`
-        : "";
     const entered = await input({
-      message: `Enter a label for this one-off backup${ownerPromptText}:`,
+      message: "Enter a label for this one-off backup:",
       validate: (val) => (val.trim() ? true : "Backup label cannot be empty."),
     });
-    return {
-      label: entered.trim(),
-      ownerPhone: identity.phone,
-      ownerLid: identity.lid,
-    };
+    return entered.trim();
   }
 
-  return {
-    label: "One-off Backup",
-    ownerPhone: identity.phone,
-    ownerLid: identity.lid,
-  };
+  return defaultSourceLabel("oneoff");
 }
 
 /**

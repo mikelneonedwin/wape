@@ -245,31 +245,23 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
     }
 
     const sourceRows = db
-      .query(
-        `SELECT id, type, label, owner_phone, owner_lid, scanned_at FROM sources`,
-      )
+      .query(`SELECT id, type, label, scanned_at FROM sources`)
       .all() as {
       id: number;
       type: string;
       label: string;
-      owner_phone: string | null;
-      owner_lid: string | null;
       scanned_at: number;
     }[];
     const sourceState = new Map<
       string,
       {
         id: number;
-        ownerPhone: string | null;
-        ownerLid: string | null;
         scannedAt: number;
       }
     >();
     for (const row of sourceRows) {
       sourceState.set(sourceKey(row.type, row.label), {
         id: row.id,
-        ownerPhone: row.owner_phone,
-        ownerLid: row.owner_lid,
         scannedAt: row.scanned_at,
       });
     }
@@ -279,61 +271,31 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
       const label = String(item.label ?? "").trim();
       if (!type || !label) continue;
       const key = sourceKey(type, label);
-      const ownerPhone = item.ownerPhone ?? null;
-      const ownerLid = item.ownerLid ?? null;
       const scannedAt = Number(item.scannedAt) || now;
       const existing = sourceState.get(key);
 
       if (!existing) {
         db.run(
-          `INSERT INTO sources (type, label, owner_phone, owner_lid, scanned_at) VALUES (?, ?, ?, ?, ?)`,
-          [type, label, ownerPhone, ownerLid, scannedAt],
+          `INSERT INTO sources (type, label, scanned_at) VALUES (?, ?, ?)`,
+          [type, label, scannedAt],
         );
         const row = db.query(`SELECT last_insert_rowid() AS id`).get() as {
           id: number;
         };
         sourceState.set(key, {
           id: row.id,
-          ownerPhone,
-          ownerLid,
           scannedAt,
         });
         received.sources++;
         continue;
       }
 
-      let nextOwnerPhone = existing.ownerPhone;
-      if (ownerPhone) {
-        if (
-          !nextOwnerPhone ||
-          scannedAt > existing.scannedAt ||
-          (scannedAt === existing.scannedAt && ownerPhone > nextOwnerPhone)
-        ) {
-          nextOwnerPhone = ownerPhone;
-        }
-      }
-      let nextOwnerLid = existing.ownerLid;
-      if (ownerLid) {
-        if (
-          !nextOwnerLid ||
-          scannedAt > existing.scannedAt ||
-          (scannedAt === existing.scannedAt && ownerLid > nextOwnerLid)
-        ) {
-          nextOwnerLid = ownerLid;
-        }
-      }
       const nextScannedAt = Math.max(existing.scannedAt, scannedAt);
-      if (
-        nextOwnerPhone !== existing.ownerPhone ||
-        nextOwnerLid !== existing.ownerLid ||
-        nextScannedAt !== existing.scannedAt
-      ) {
-        db.run(
-          `UPDATE sources SET owner_phone = ?, owner_lid = ?, scanned_at = ? WHERE id = ?`,
-          [nextOwnerPhone, nextOwnerLid, nextScannedAt, existing.id],
-        );
-        existing.ownerPhone = nextOwnerPhone;
-        existing.ownerLid = nextOwnerLid;
+      if (nextScannedAt !== existing.scannedAt) {
+        db.run(`UPDATE sources SET scanned_at = ? WHERE id = ?`, [
+          nextScannedAt,
+          existing.id,
+        ]);
         existing.scannedAt = nextScannedAt;
         received.sources++;
       }
