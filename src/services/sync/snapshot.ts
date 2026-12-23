@@ -136,7 +136,7 @@ export function createSyncSnapshot(): SyncSnapshot {
 
   const groups = db
     .query(
-      `SELECT s.type AS source_type, s.label AS source_label, g.jid, g.subject, g.community_name, g.participant_count, g.participant_count_at
+      `SELECT s.type AS source_type, s.label AS source_label, g.jid, g.subject, g.community_name, g.group_type, g.participant_count, g.participant_count_at
        FROM groups g
        JOIN sources s ON s.id = g.source_id
        ORDER BY s.type ASC, s.label ASC, g.jid ASC`,
@@ -147,6 +147,7 @@ export function createSyncSnapshot(): SyncSnapshot {
     jid: string;
     subject: string;
     community_name: string | null;
+    group_type: number | null;
     participant_count: number | null;
     participant_count_at: number | null;
   }[];
@@ -306,6 +307,7 @@ export function createSyncSnapshot(): SyncSnapshot {
         jid: row.jid,
         subject: row.subject,
         communityName: row.community_name,
+        groupType: row.group_type,
         participantCount: row.participant_count,
         participantCountAt: row.participant_count_at,
       })),

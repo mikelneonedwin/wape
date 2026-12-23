@@ -28,6 +28,7 @@ import {
   saveLinks,
   saveNotedComparison,
   saveRoom,
+  searchGroupHistory,
   setRoomRankIgnores,
 } from "../src/services/wape-store";
 
@@ -206,6 +207,7 @@ describe("wape sync snapshots", () => {
             jid: "111@g.us",
             subject: "Shared Group",
             communityName: "Community A",
+            groupType: 3,
             phones: ["08012345678"],
           },
         ],
@@ -236,6 +238,7 @@ describe("wape sync snapshots", () => {
       expect(provenance?.groups.map((g) => g.subject)).toContain(
         "Shared Group",
       );
+      expect(searchGroupHistory("shared")?.[0]?.groupType).toBe(3);
       expect(
         provenance?.sources.some((s) => s.sourceLabel === "Client A"),
       ).toBe(true);
