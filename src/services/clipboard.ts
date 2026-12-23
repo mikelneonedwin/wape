@@ -15,12 +15,13 @@ function copyViaXclip(text: string): Promise<boolean> {
   });
 }
 
+type ClipboardWriter = (text: string) => Promise<boolean>;
+
 /**
- * Copies plain text to the system clipboard across OSes (macOS, Windows, Linux, WSL).
- * Uses native xclip on Linux when available to prevent daemon drop-outs, falling back to clipboardy.
- * Fails gracefully if no display/clipboard daemon is available in headless environments.
+ * Writes to the real system clipboard: xclip on Linux when available,
+ * falling back to clipboardy.
  */
-export async function copyToClipboard(text: string): Promise<boolean> {
+async function writeToSystemClipboard(text: string): Promise<boolean> {
   if (process.platform === "linux") {
     const xclipSuccess = await copyViaXclip(text);
     if (xclipSuccess) return true;
@@ -35,4 +36,22 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * Copies plain text to the system clipboard across OSes (macOS, Windows, Linux, WSL).
+ * Uses native xclip on Linux when available to prevent daemon drop-outs, falling back to clipboardy.
+ * Fails gracefully if no display/clipboard daemon is available in headless environments.
+ * Set WAPE_DISABLE_CLIPBOARD to skip the copy entirely, for tests and scripted runs
+ * that must not overwrite the clipboard of the machine they run on.
+ *
+ * The writer is injectable so tests can exercise the copy logic with a fake
+ * instead of overwriting the clipboard of the machine running them.
+ */
+export async function copyToClipboard(
+  text: string,
+  write: ClipboardWriter = writeToSystemClipboard,
+): Promise<boolean> {
+  if (process.env.WAPE_DISABLE_CLIPBOARD) return false;
+  return write(text);
 }

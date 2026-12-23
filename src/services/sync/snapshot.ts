@@ -98,12 +98,9 @@ export function createSyncSnapshot(): SyncSnapshot {
   const db = getWapeDb();
 
   const lists = db
-    .query(
-      `SELECT name, is_global, created_at, updated_at FROM lists ORDER BY name ASC`,
-    )
+    .query(`SELECT name, created_at, updated_at FROM lists ORDER BY name ASC`)
     .all() as {
     name: string;
-    is_global: number;
     created_at: number;
     updated_at: number;
   }[];
@@ -280,7 +277,6 @@ export function createSyncSnapshot(): SyncSnapshot {
     database: {
       lists: lists.map((row) => ({
         name: row.name,
-        isGlobal: Boolean(row.is_global),
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       })),

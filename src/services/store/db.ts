@@ -14,14 +14,6 @@ export function getWapeListsDir(): string {
   return join(getWapeDir(), "lists");
 }
 
-export function getMainListPath(): string {
-  return join(getWapeListsDir(), "main.txt");
-}
-
-export function getLockListPath(): string {
-  return join(getWapeListsDir(), "lock.txt");
-}
-
 let cachedDb: Database | null = null;
 let currentDbPath: string | null = null;
 
@@ -58,7 +50,6 @@ function initWapeDbSchema(db: Database): void {
     CREATE TABLE IF NOT EXISTS lists (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT UNIQUE NOT NULL,
-      is_global INTEGER NOT NULL DEFAULT 0,
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
@@ -201,6 +192,17 @@ function initWapeDbSchema(db: Database): void {
     CREATE INDEX IF NOT EXISTS idx_gc_group_kind_time ON group_contributions(group_jid, item_kind, produced_at);
   `);
 
+  // Lists used to carry a global flag for the special main and lock lists.
+  // That concept is gone, so remove the two old default lists and drop the
+  // column from older databases.
+  const listsCols = db.query(`PRAGMA table_info(lists)`).all() as {
+    name: string;
+  }[];
+  if (listsCols.some((c) => c.name === "is_global")) {
+    db.run(`DELETE FROM lists WHERE name IN ('main', 'lock')`);
+    db.run(`ALTER TABLE lists DROP COLUMN is_global`);
+  }
+
   const savedLinksCols = db.query(`PRAGMA table_info(saved_links)`).all() as {
     name: string;
   }[];
@@ -264,17 +266,6 @@ function initWapeDbSchema(db: Database): void {
       }
     })();
   }
-
-  // Ensure default global lists exist
-  const now = Date.now();
-  db.run(
-    `INSERT OR IGNORE INTO lists (name, is_global, created_at, updated_at) VALUES ('main', 1, ?, ?)`,
-    [now, now],
-  );
-  db.run(
-    `INSERT OR IGNORE INTO lists (name, is_global, created_at, updated_at) VALUES ('lock', 1, ?, ?)`,
-    [now, now],
-  );
 
   // Clean up any accidentally created path-based lists from previous runs
   const badLists = db
@@ -394,10 +385,9 @@ function migrateLegacyDataToSqlite(db: Database): void {
       for (const file of files) {
         if (!file.endsWith(".txt")) continue;
         const listName = file.replace(/\.txt$/, "");
-        const isGlobal = listName === "main" || listName === "lock" ? 1 : 0;
         db.run(
-          `INSERT OR IGNORE INTO lists (name, is_global, created_at, updated_at) VALUES (?, ?, ?, ?)`,
-          [listName, isGlobal, now, now],
+          `INSERT OR IGNORE INTO lists (name, created_at, updated_at) VALUES (?, ?, ?)`,
+          [listName, now, now],
         );
         const listRow = db
           .query(`SELECT id FROM lists WHERE name = ?`)

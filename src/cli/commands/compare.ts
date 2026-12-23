@@ -399,7 +399,7 @@ export function registerCompare(program: Command): void {
           }[] = [];
 
           if (!targets || targets.length === 0) {
-            resolvedTargets = resolveDefaultCompareTargets("mainLock");
+            resolvedTargets = resolveDefaultCompareTargets();
           } else {
             resolvedTargets = resolveExplicitCompareTargets(targets, "compare");
           }
@@ -453,7 +453,7 @@ export function registerCompare(program: Command): void {
           let resolvedTargets: { label: string; filePath: string }[] = [];
 
           if (!targets || targets.length === 0) {
-            resolvedTargets = resolveDefaultCompareTargets("roomsOrMainLock");
+            resolvedTargets = resolveDefaultCompareTargets();
           } else {
             resolvedTargets = resolveExplicitCompareTargets(targets, "bundle");
           }

@@ -585,7 +585,7 @@ export function getContactProvenance(phone: string): ContactProvenance | null {
        FROM list_contacts lc
        JOIN lists l ON l.id = lc.list_id
        WHERE lc.contact_id = ?
-       ORDER BY l.is_global DESC, l.name ASC`,
+       ORDER BY l.name ASC`,
     )
     .all(contactRow.id) as { name: string }[];
 

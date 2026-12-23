@@ -75,8 +75,6 @@ wape scan my-room
 
 # Direct output to a specific list name or file
 wape scan my-room --to leads
-wape scan my-room --to main
-wape scan my-room --to lock
 
 # Include ignored groups in ad-hoc selection
 wape scan --include-ignored
@@ -108,7 +106,7 @@ Finds contacts present in all target lists, rooms, or vCard (`.vcf`) files, and 
 `wape compare` automatically maintains an order-independent record in SQLite. Any newly discovered common contacts are highlighted with a `[NEW]` badge, automatically copied to your clipboard, and recorded so they are no longer marked as new on subsequent comparisons.
 
 ```bash
-# Compare global main and lock lists (default if no targets provided)
+# Compare your default rooms, or every room when none are configured
 wape compare
 
 # Compare two or more specific lists or rooms
@@ -392,12 +390,11 @@ wape print <target>
 
 # Import and merge contacts from external text or vCard (.vcf) files
 wape lists import <target> contacts.vcf extra.txt
-wape lists import main leads.vcf
-wape lists import lock locked_numbers.vcf
+wape lists import leads leads.vcf
 
 # Remove contacts present in external files from a list or room
 wape lists remove <target> contacts.vcf
-wape lists remove main unsubscribed.txt
+wape lists remove leads unsubscribed.txt
 
 # Empty contacts from a specific list
 wape lists clear <target>

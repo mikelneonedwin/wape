@@ -131,40 +131,14 @@ export function handleStats(targets?: string[]) {
 }
 
 /**
- * Resolves the target and source files for patch and unpatch: the global
- * main or lock list with --main or --lock, otherwise the first argument
- * is the target and the rest are files. The two actions differ only in
- * their wording, passed in here.
+ * Resolves the target and source files for patch and unpatch: the first
+ * argument is the target and the rest are files. The two actions differ
+ * only in their wording, passed in here.
  */
 function resolvePatchTarget(
   args: string[],
-  opts: { main?: boolean; lock?: boolean },
   action: "patch" | "unpatch",
 ): { targetLabel: string; targetListPath: string; fileArgs: string[] } {
-  if (opts.main && opts.lock) {
-    console.error(
-      pc.red(
-        "\n❌ Error: Cannot specify both --main and --lock simultaneously.\n",
-      ),
-    );
-    process.exit(1);
-  }
-
-  if (opts.main) {
-    return {
-      targetLabel: "Global Main List",
-      targetListPath: "main",
-      fileArgs: args,
-    };
-  }
-  if (opts.lock) {
-    return {
-      targetLabel: "Global Lock List",
-      targetListPath: "lock",
-      fileArgs: args,
-    };
-  }
-
   if (args.length < 2) {
     console.error(
       pc.red(
@@ -265,14 +239,10 @@ export function printPatchReport(report: {
 /**
  * Patch / Import Handler
  */
-export function handlePatch(
-  args: string[] = [],
-  opts: { main?: boolean; lock?: boolean } = {},
-) {
+export function handlePatch(args: string[] = []) {
   try {
     const { targetLabel, targetListPath, fileArgs } = resolvePatchTarget(
       args,
-      opts,
       "patch",
     );
 
@@ -317,14 +287,10 @@ export function handlePatch(
 /**
  * Unpatch / Remove Handler
  */
-export function handleUnpatch(
-  args: string[] = [],
-  opts: { main?: boolean; lock?: boolean } = {},
-) {
+export function handleUnpatch(args: string[] = []) {
   try {
     const { targetLabel, targetListPath, fileArgs } = resolvePatchTarget(
       args,
-      opts,
       "unpatch",
     );
 

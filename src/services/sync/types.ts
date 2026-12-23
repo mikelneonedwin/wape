@@ -4,7 +4,6 @@ export const SYNC_PROTOCOL_VERSION = 3;
 
 export interface SyncListRecord {
   name: string;
-  isGlobal: boolean;
   createdAt: number;
   updatedAt: number;
 }

@@ -2,13 +2,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { normalizeNigerianPhoneNumber } from "../phone";
-import {
-  getLockListPath,
-  getMainListPath,
-  getWapeDb,
-  getWapeListsDir,
-  normalizeListName,
-} from "./db";
+import { getWapeDb, getWapeListsDir, normalizeListName } from "./db";
 import {
   getContactIdsByPhone,
   insertMissingContacts,
@@ -19,16 +13,13 @@ import {
 /**
  * List Management API
  */
-export function getOrCreateList(
-  name: string,
-  isGlobal = 0,
-): { id: number; name: string } {
+export function getOrCreateList(name: string): { id: number; name: string } {
   const db = getWapeDb();
   const clean = normalizeListName(name);
   const now = Date.now();
   db.run(
-    `INSERT OR IGNORE INTO lists (name, is_global, created_at, updated_at) VALUES (?, ?, ?, ?)`,
-    [clean, isGlobal, now, now],
+    `INSERT OR IGNORE INTO lists (name, created_at, updated_at) VALUES (?, ?, ?)`,
+    [clean, now, now],
   );
   const row = db
     .query(`SELECT id, name FROM lists WHERE name = ?`)
@@ -42,24 +33,22 @@ export function getOrCreateList(
 export function getAllKnownLists(): {
   name: string;
   path: string;
-  isGlobal: boolean;
   count: number;
 }[] {
   const db = getWapeDb();
   const rows = db
     .query(
-      `SELECT l.name, l.is_global, COUNT(lc.contact_id) as count
+      `SELECT l.name, COUNT(lc.contact_id) as count
        FROM lists l
        LEFT JOIN list_contacts lc ON l.id = lc.list_id
        GROUP BY l.id
-       ORDER BY l.is_global DESC, l.name ASC`,
+       ORDER BY l.name ASC`,
     )
-    .all() as { name: string; is_global: number; count: number }[];
+    .all() as { name: string; count: number }[];
 
   return rows.map((r) => ({
-    name: r.is_global ? `${r.name} (Global)` : r.name,
+    name: r.name,
     path: resolveListFilePath(r.name),
-    isGlobal: Boolean(r.is_global),
     count: Number(r.count),
   }));
 }
@@ -392,15 +381,6 @@ export function clearListContacts(listName: string): {
  */
 export function resolveListFilePath(listNameOrPath: string): string {
   const trimmed = listNameOrPath.trim();
-  const lower = trimmed.toLowerCase();
-
-  if (lower === "main" || lower === "main.txt") {
-    return getMainListPath();
-  }
-
-  if (lower === "lock" || lower === "lock.txt") {
-    return getLockListPath();
-  }
 
   // If explicit absolute path or homedir path
   if (isAbsolute(trimmed) || trimmed.startsWith("~")) {

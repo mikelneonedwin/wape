@@ -752,52 +752,42 @@ export function registerRooms(program: Command): void {
   roomCmd
     .command("scan [ids...]", { hidden: true })
     .description("Scan all configured rooms, or specific rooms by ID")
-    .option("--main", "Force export to global main list")
-    .option("--lock", "Force export to global lock list")
-    .action(
-      async (ids?: string[], opts?: { main?: boolean; lock?: boolean }) => {
-        const allRooms = getRooms();
-        if (allRooms.length === 0) {
-          console.log(
-            pc.yellow(
-              "\nNo rooms configured. Use 'wape rooms new <id>' first.\n",
+    .action(async (ids?: string[]) => {
+      const allRooms = getRooms();
+      if (allRooms.length === 0) {
+        console.log(
+          pc.yellow(
+            "\nNo rooms configured. Use 'wape rooms new <id>' first.\n",
+          ),
+        );
+        return;
+      }
+
+      const { db, groups } = await loadDbAndGroups();
+
+      if (!ids || ids.length === 0) {
+        console.log(
+          pc.cyan(
+            `\n🏠 Scanning all ${allRooms.length} configured room(s)...\n`,
+          ),
+        );
+        await scanMultipleRooms(db, groups, allRooms);
+        return;
+      }
+
+      for (const id of ids) {
+        const room = getRoomById(id);
+        if (!room) {
+          console.error(
+            pc.red(
+              `\n❌ Error: Room '${id}' not found. Use 'wape rooms list' to see all rooms.\n`,
             ),
           );
-          return;
+          continue;
         }
-
-        const { db, groups } = await loadDbAndGroups();
-
-        if (!ids || ids.length === 0) {
-          console.log(
-            pc.cyan(
-              `\n🏠 Scanning all ${allRooms.length} configured room(s)...\n`,
-            ),
-          );
-          if (opts?.main || opts?.lock) {
-            for (const room of allRooms) {
-              await scanSingleRoom(db, groups, room, opts);
-            }
-          } else {
-            await scanMultipleRooms(db, groups, allRooms);
-          }
-          return;
-        }
-
-        for (const id of ids) {
-          const room = getRoomById(id);
-          if (!room) {
-            console.error(
-              pc.red(
-                `\n❌ Error: Room '${id}' not found. Use 'wape rooms list' to see all rooms.\n`,
-              ),
-            );
-            continue;
-          }
-          await scanSingleRoom(db, groups, room, opts);
-        }
-      },
-    );
+        await scanSingleRoom(db, groups, room);
+      }
+    });
 
   registerRoomCompareAndBundle(roomCmd);
 

@@ -234,25 +234,13 @@ export async function executeGroupExport(
   } else {
     const knownLists = getAllKnownLists();
     const listChoices = [
-      {
-        name: `Main List (${pc.bold("main")})`,
-        value: "main",
-        description: "Primary global contacts list",
-      },
-      {
-        name: `Lock List (${pc.bold("lock")})`,
-        value: "lock",
-        description: "Secondary/lock global contacts list",
-      },
-      ...knownLists
-        .filter((l) => !l.isGlobal)
-        .map((l) => {
-          return {
-            name: `${pc.bold(l.name)} ${pc.yellow(`(${l.count.toLocaleString()} contacts)`)}`,
-            value: l.name,
-            description: `List: ${l.name}`,
-          };
-        }),
+      ...knownLists.map((l) => {
+        return {
+          name: `${pc.bold(l.name)} ${pc.yellow(`(${l.count.toLocaleString()} contacts)`)}`,
+          value: l.name,
+          description: `List: ${l.name}`,
+        };
+      }),
       {
         name: "Custom List (enter list name)",
         value: "__custom__",
@@ -455,8 +443,6 @@ export async function scanSingleRoom(
   groups: Awaited<ReturnType<typeof fetchAllGroups>>,
   room: Room,
   opts?: {
-    main?: boolean;
-    lock?: boolean;
     targetList?: string;
     scanType?: "primary" | "oneoff";
     sourceLabel?: string;
@@ -484,8 +470,6 @@ export async function scanSingleRoom(
 
   let forcedList: string | undefined;
   if (opts?.targetList) forcedList = normalizeListName(opts.targetList);
-  else if (opts?.main) forcedList = "main";
-  else if (opts?.lock) forcedList = "lock";
 
   await executeGroupExport(db, activeJids, labels, {
     forcedTargetList: forcedList,

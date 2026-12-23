@@ -65,7 +65,7 @@ export async function handleReset(
         name: `📋 List: ${l.name} (${l.count.toLocaleString()} contacts)`,
         value: {
           type: "list",
-          name: l.isGlobal ? l.name.replace(/ \(Global\)$/, "") : l.name,
+          name: l.name,
           label: l.name,
         },
       });

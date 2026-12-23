@@ -149,33 +149,31 @@ export interface CompareTarget {
 
 /**
  * Where compare and bundle aim when the user named no targets: the
- * configured default rooms when there are at least two, otherwise the
- * caller's fallback (every room when there are at least two, else the
- * main and lock lists, or just main and lock).
+ * configured default rooms when there are at least two, otherwise every
+ * configured room when there are at least two. Exits with an error when
+ * there is nothing to compare.
  */
-export function resolveDefaultCompareTargets(
-  fallback: "mainLock" | "roomsOrMainLock",
-): CompareTarget[] {
+export function resolveDefaultCompareTargets(): CompareTarget[] {
   const cfg = getAppConfig();
   if (cfg.defaultCompareRooms && cfg.defaultCompareRooms.length >= 2) {
     return cfg.defaultCompareRooms.map((t) => resolveTargetToList(t));
   }
-  if (fallback === "roomsOrMainLock") {
-    const allRooms = getRooms();
-    if (allRooms.length >= 2) {
-      return allRooms.map((r) => {
-        const listName = getRoomTargetListName(r);
-        return {
-          label: `Room '${r.id}'`,
-          filePath: listName,
-        };
-      });
-    }
+  const allRooms = getRooms();
+  if (allRooms.length >= 2) {
+    return allRooms.map((r) => {
+      const listName = getRoomTargetListName(r);
+      return {
+        label: `Room '${r.id}'`,
+        filePath: listName,
+      };
+    });
   }
-  return [
-    { label: "Main List", filePath: "main" },
-    { label: "Lock List", filePath: "lock" },
-  ];
+  console.error(
+    pc.red(
+      "\n❌ Error: Nothing to compare. Provide at least two lists or rooms, or set default compare rooms with 'wape config set --default-compare'.\n",
+    ),
+  );
+  process.exit(1);
 }
 
 /**

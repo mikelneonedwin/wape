@@ -127,8 +127,6 @@ export function registerOneoff(program: Command): void {
       "-t, --target-list <nameOrPath>",
       "Direct output to a specific list file or name",
     )
-    .option("--main", "Force output to global main list")
-    .option("--lock", "Force output to global lock list")
     .option(
       "--stdout",
       "Print extracted contacts to stdout without saving to any list or recording provenance",
@@ -141,8 +139,6 @@ export function registerOneoff(program: Command): void {
           backup?: string;
           label?: string;
           targetList?: string;
-          main?: boolean;
-          lock?: boolean;
           stdout?: boolean;
         },
       ) => {
@@ -168,10 +164,6 @@ export function registerOneoff(program: Command): void {
           let forcedList: string | undefined;
           if (options?.targetList) {
             forcedList = normalizeListName(options.targetList);
-          } else if (options?.main) {
-            forcedList = "main";
-          } else if (options?.lock) {
-            forcedList = "lock";
           }
 
           let roomToScan: Room | null = null;
@@ -190,8 +182,6 @@ export function registerOneoff(program: Command): void {
 
           if (roomToScan) {
             await scanSingleRoom(db, groups, roomToScan, {
-              main: options?.main,
-              lock: options?.lock,
               targetList: options?.targetList,
               scanType: "oneoff",
               sourceLabel: backupLabel,
@@ -296,8 +286,6 @@ export function registerOneoff(program: Command): void {
       "-t, --target-list <nameOrPath>",
       "Direct output to a specific list file or name",
     )
-    .option("--main", "Force output to global main list")
-    .option("--lock", "Force output to global lock list")
     .action(
       async (
         targets?: string[],
@@ -306,8 +294,6 @@ export function registerOneoff(program: Command): void {
           backup?: string;
           label?: string;
           targetList?: string;
-          main?: boolean;
-          lock?: boolean;
         },
       ) => {
         try {
@@ -333,10 +319,6 @@ export function registerOneoff(program: Command): void {
           let forcedList: string | undefined;
           if (options?.targetList) {
             forcedList = normalizeListName(options.targetList);
-          } else if (options?.main) {
-            forcedList = "main";
-          } else if (options?.lock) {
-            forcedList = "lock";
           }
 
           const { targetJids, selectedLabels } =
@@ -352,7 +334,7 @@ export function registerOneoff(program: Command): void {
           // Resolve targets for comparison
           let resolvedTargets: { label: string; filePath: string }[] = [];
           if (!targets || targets.length === 0) {
-            resolvedTargets = resolveDefaultCompareTargets("roomsOrMainLock");
+            resolvedTargets = resolveDefaultCompareTargets();
           } else {
             resolvedTargets = resolveExplicitCompareTargets(targets, "compare");
           }

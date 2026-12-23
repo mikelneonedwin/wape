@@ -44,8 +44,6 @@ export function registerScan(program: Command): void {
       "--target-list <nameOrPath>",
       "Direct output to a specific list file or name (alias for --to)",
     )
-    .option("--main", "Force output to global main list")
-    .option("--lock", "Force output to global lock list")
     .option("--include-ignored", "Include ignored groups in ad-hoc selection")
     .option("--adhoc", "Skip room selection and pick groups directly")
     .option(
@@ -61,8 +59,6 @@ export function registerScan(program: Command): void {
           label?: string;
           to?: string;
           targetList?: string;
-          main?: boolean;
-          lock?: boolean;
           includeIgnored?: boolean;
           adhoc?: boolean;
           stdout?: boolean;
@@ -139,8 +135,6 @@ export function registerScan(program: Command): void {
 
           if (roomToScan) {
             await scanSingleRoom(db, groups, roomToScan, {
-              main: options?.main,
-              lock: options?.lock,
               targetList: targetListArg,
               scanType,
               sourceLabel: backupLabel,
@@ -185,10 +179,6 @@ export function registerScan(program: Command): void {
             let forcedList: string | undefined;
             if (targetListArg) {
               forcedList = normalizeListName(targetListArg);
-            } else if (options?.main) {
-              forcedList = "main";
-            } else if (options?.lock) {
-              forcedList = "lock";
             }
 
             await executeGroupExport(db, targetJids, selectedLabels, {

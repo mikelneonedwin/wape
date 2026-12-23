@@ -31,15 +31,11 @@ export function registerLegacyAliases(program: Command): void {
   program
     .command("patch [args...]", { hidden: true })
     .description("Legacy alias for 'wape lists import'")
-    .option("--main", "Patch into global main list")
-    .option("--lock", "Patch into global lock list")
     .action(handlePatch);
 
   program
     .command("unpatch [args...]", { hidden: true })
     .description("Legacy alias for 'wape lists remove'")
-    .option("--main", "Unpatch from global main list")
-    .option("--lock", "Unpatch from global lock list")
     .action(handleUnpatch);
 
   program

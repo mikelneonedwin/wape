@@ -143,22 +143,20 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
     const now = Date.now();
 
     const listRows = db
-      .query(`SELECT id, name, is_global, created_at, updated_at FROM lists`)
+      .query(`SELECT id, name, created_at, updated_at FROM lists`)
       .all() as {
       id: number;
       name: string;
-      is_global: number;
       created_at: number;
       updated_at: number;
     }[];
     const listState = new Map<
       string,
-      { id: number; isGlobal: number; createdAt: number; updatedAt: number }
+      { id: number; createdAt: number; updatedAt: number }
     >();
     for (const row of listRows) {
       listState.set(row.name, {
         id: row.id,
-        isGlobal: row.is_global,
         createdAt: row.created_at,
         updatedAt: row.updated_at,
       });
@@ -167,22 +165,20 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
     for (const item of incomingDb.lists ?? []) {
       const name = normalizeListName(String(item.name ?? ""));
       if (!name) continue;
-      const isGlobal = item.isGlobal ? 1 : 0;
       const createdAt = Number(item.createdAt) || now;
       const updatedAt = Number(item.updatedAt) || now;
       const existing = listState.get(name);
 
       if (!existing) {
         db.run(
-          `INSERT INTO lists (name, is_global, created_at, updated_at) VALUES (?, ?, ?, ?)`,
-          [name, isGlobal, createdAt, updatedAt],
+          `INSERT INTO lists (name, created_at, updated_at) VALUES (?, ?, ?)`,
+          [name, createdAt, updatedAt],
         );
         const row = db.query(`SELECT last_insert_rowid() AS id`).get() as {
           id: number;
         };
         listState.set(name, {
           id: row.id,
-          isGlobal,
           createdAt,
           updatedAt,
         });
@@ -190,23 +186,19 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
         continue;
       }
 
-      const nextIsGlobal = Math.max(existing.isGlobal, isGlobal);
       const nextCreatedAt = Math.min(existing.createdAt, createdAt);
       const nextUpdatedAt = Math.max(existing.updatedAt, updatedAt);
-      const semanticChanged = nextIsGlobal !== existing.isGlobal;
       if (
-        semanticChanged ||
         nextCreatedAt !== existing.createdAt ||
         nextUpdatedAt !== existing.updatedAt
       ) {
-        db.run(
-          `UPDATE lists SET is_global = ?, created_at = ?, updated_at = ? WHERE id = ?`,
-          [nextIsGlobal, nextCreatedAt, nextUpdatedAt, existing.id],
-        );
-        existing.isGlobal = nextIsGlobal;
+        db.run(`UPDATE lists SET created_at = ?, updated_at = ? WHERE id = ?`, [
+          nextCreatedAt,
+          nextUpdatedAt,
+          existing.id,
+        ]);
         existing.createdAt = nextCreatedAt;
         existing.updatedAt = nextUpdatedAt;
-        if (semanticChanged) received.lists++;
       }
     }
 

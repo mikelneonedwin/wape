@@ -1145,8 +1145,6 @@ describe("Group and Community Extractor", () => {
       getWapeDir,
       getWapeConfigFile,
       getWapeListsDir,
-      getMainListPath,
-      getLockListPath,
       getRoomsConfigFile,
       getSavedLinksFile,
       resolveListFilePath,
@@ -1155,15 +1153,10 @@ describe("Group and Community Extractor", () => {
     expect(getWapeDir()).toBe(customHome);
     expect(getWapeConfigFile()).toBe(join(customHome, "config.json"));
     expect(getWapeListsDir()).toBe(join(customHome, "lists"));
-    expect(getMainListPath()).toBe(join(customHome, "lists", "main.txt"));
-    expect(getLockListPath()).toBe(join(customHome, "lists", "lock.txt"));
     expect(getRoomsConfigFile()).toBe(join(customHome, "rooms.json"));
     expect(getSavedLinksFile()).toBe(join(customHome, "links.json"));
     expect(resolveListFilePath("leads")).toBe(
       join(customHome, "lists", "leads.txt"),
-    );
-    expect(resolveListFilePath("main")).toBe(
-      join(customHome, "lists", "main.txt"),
     );
 
     const { rmSync, existsSync } = await import("node:fs");
@@ -2946,11 +2939,44 @@ describe("Group and Community Extractor", () => {
     unlinkSync(newerFile);
   });
 
-  it("handles copyToClipboard without throwing error in any environment", async () => {
-    const res = await copyToClipboard(
-      "0801 234 5678  [NEW]\n0802 345 6789  [NEW]",
+  it("copies through the clipboard writer and can be disabled", async () => {
+    const previous = process.env.WAPE_DISABLE_CLIPBOARD;
+
+    // Disabled (the test setup default): the writer must never run.
+    let disabledCall = false;
+    const disabledResult = await copyToClipboard(
+      "0801 234 5678  [NEW]",
+      async () => {
+        disabledCall = true;
+        return true;
+      },
     );
-    expect(typeof res).toBe("boolean");
+    expect(disabledResult).toBe(false);
+    expect(disabledCall).toBe(false);
+
+    // Enabled: the writer receives the exact text and its result is returned.
+    delete process.env.WAPE_DISABLE_CLIPBOARD;
+    try {
+      const written: string[] = [];
+      const result = await copyToClipboard(
+        "0801 234 5678  [NEW]\n0802 345 6789  [NEW]",
+        async (text) => {
+          written.push(text);
+          return true;
+        },
+      );
+      expect(result).toBe(true);
+      expect(written).toEqual(["0801 234 5678  [NEW]\n0802 345 6789  [NEW]"]);
+
+      const failed = await copyToClipboard("0803 111 2222", async () => false);
+      expect(failed).toBe(false);
+    } finally {
+      if (previous === undefined) {
+        delete process.env.WAPE_DISABLE_CLIPBOARD;
+      } else {
+        process.env.WAPE_DISABLE_CLIPBOARD = previous;
+      }
+    }
   });
 
   it("guarantees WhatsApp owner phone identification via JID type 11", async () => {
