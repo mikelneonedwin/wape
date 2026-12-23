@@ -88,6 +88,7 @@ function initWapeDbSchema(db: Database): void {
       jid TEXT NOT NULL,
       subject TEXT NOT NULL,
       community_name TEXT,
+      group_type INTEGER,
       participant_count INTEGER,
       participant_count_at INTEGER,
       UNIQUE(source_id, jid)
@@ -220,6 +221,9 @@ function initWapeDbSchema(db: Database): void {
   }
   if (!groupsColNames.has("participant_count_at")) {
     db.run(`ALTER TABLE groups ADD COLUMN participant_count_at INTEGER`);
+  }
+  if (!groupsColNames.has("group_type")) {
+    db.run(`ALTER TABLE groups ADD COLUMN group_type INTEGER`);
   }
 
   // Each monitor can be limited to several rooms. Older databases kept a

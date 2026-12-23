@@ -501,6 +501,22 @@ function formatGroupLookupStatusBadge(input: {
   }
 }
 
+function formatGroupLookupContext(result: GroupLookupResult): string {
+  if (result.isCommunity && !result.isAnnouncement) {
+    return `${pc.magenta(pc.bold("[🏛️ Community]"))} • `;
+  }
+  if (result.communityName) {
+    const announcement = result.isAnnouncement
+      ? ` ${pc.yellow("[Announcement]")}`
+      : "";
+    return `${pc.cyan(`[🏛️  ${result.communityName}]`)}${announcement} • `;
+  }
+  if (result.isAnnouncement) {
+    return `${pc.yellow("[Announcement]")} • `;
+  }
+  return `${pc.dim("[Standalone]")} • `;
+}
+
 /**
  * Prints group lookup matches with a plain membership verdict for each group:
  * whether you are still in it, left it, or only know it from a one-off scan
@@ -554,9 +570,7 @@ export function printGroupLookupResults(options: {
       result,
       checkedBackupKind: options.checkedBackupKind,
     });
-    const community = result.communityName
-      ? `${pc.cyan(`[🏛️  ${result.communityName}]`)} • `
-      : `${pc.dim("[Standalone]")} • `;
+    const community = formatGroupLookupContext(result);
 
     const checkedBackupNoun =
       options?.checkedBackupKind === "adhoc"
@@ -588,26 +602,27 @@ export function printGroupLookupResults(options: {
       result.rooms.length > 0 ||
       result.ignoredAt !== null;
 
+    const entity = result.isCommunity ? "community" : "group";
     if (result.status === "still-in") {
       details.push(
         isAdhocChecked
-          ? `${checkedOwnerSubject} is still in this group.`
-          : "You're still in this group.",
+          ? `${checkedOwnerSubject} is still in this ${entity}.`
+          : `You're still in this ${entity}.`,
       );
     } else if (result.status === "left" && result.inCurrentBackup) {
       details.push(
         isAdhocChecked
-          ? `${checkedOwnerSubject} left this group, but its chat is still in the checked backup.`
-          : "You left this group, but its chat is still in your current backup.",
+          ? `${checkedOwnerSubject} left this ${entity}, but it is still in the checked backup.`
+          : `You left this ${entity}, but it is still in your current backup.`,
       );
     } else if (result.status === "left") {
       details.push(
-        "You were in this group, and it is no longer in your current backup.",
+        `You were in this ${entity}, and it is no longer in your current backup.`,
       );
     } else if (result.status === "not-in-your-backup" && isAdhocChecked) {
       details.push(
         hasOwnEvidence
-          ? "You were in this group in your own scan history, but it is not in the checked one-off backup."
+          ? `You were in this ${entity} in your own scan history, but it is not in the checked one-off backup.`
           : "It is not in the checked one-off backup either.",
       );
     } else if (
@@ -616,19 +631,19 @@ export function printGroupLookupResults(options: {
       result.hasOneoffHistory
     ) {
       details.push(
-        "No record of you being in this group. It was only seen in one-off collections.",
+        `No record of you being in this ${entity}. It was only seen in one-off collections.`,
       );
     } else if (result.status === "unknown" && result.inCurrentBackup) {
       details.push(
-        "This chat is in the backup with no recorded participants, so membership cannot be told from the backup.",
+        `This ${entity} is in the backup with no recorded participants, so membership cannot be told from the backup.`,
       );
     } else if (result.status === "unknown" && result.hasOwnHistory) {
       details.push(
-        "You were in this group, but the current backup could not be checked.",
+        `You were in this ${entity}, but the current backup could not be checked.`,
       );
     } else if (result.status === "unknown" && result.hasOneoffHistory) {
       details.push(
-        "This group was seen in a one-off scan, but the current backup could not be checked.",
+        `This ${entity} was seen in a one-off scan, but the current backup could not be checked.`,
       );
     }
 

@@ -303,7 +303,7 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
 
     const groupRows = db
       .query(
-        `SELECT g.id, g.source_id, g.jid, g.subject, g.community_name, g.participant_count, g.participant_count_at, s.type, s.label
+        `SELECT g.id, g.source_id, g.jid, g.subject, g.community_name, g.group_type, g.participant_count, g.participant_count_at, s.type, s.label
          FROM groups g
          JOIN sources s ON s.id = g.source_id`,
       )
@@ -313,6 +313,7 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
       jid: string;
       subject: string;
       community_name: string | null;
+      group_type: number | null;
       participant_count: number | null;
       participant_count_at: number | null;
       type: string;
@@ -324,6 +325,7 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
         id: number;
         subject: string;
         communityName: string | null;
+        groupType: number | null;
         participantCount: number | null;
         participantCountAt: number | null;
       }
@@ -333,6 +335,7 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
         id: row.id,
         subject: row.subject,
         communityName: row.community_name,
+        groupType: row.group_type,
         participantCount: row.participant_count,
         participantCountAt: row.participant_count_at,
       });
@@ -355,6 +358,14 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
         item.communityName ?? null,
         groupState.get(key)?.communityName ?? null,
       );
+      const incomingGroupType =
+        item.groupType !== undefined &&
+        item.groupType !== null &&
+        Number.isFinite(item.groupType)
+          ? Math.trunc(item.groupType)
+          : null;
+      const groupType =
+        incomingGroupType ?? groupState.get(key)?.groupType ?? null;
       const existing = groupState.get(key);
 
       const incomingParticipantCount = sanitizeParticipantCount(
@@ -370,12 +381,13 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
 
       if (!existing) {
         db.run(
-          `INSERT INTO groups (source_id, jid, subject, community_name, participant_count, participant_count_at) VALUES (?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO groups (source_id, jid, subject, community_name, group_type, participant_count, participant_count_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
           [
             source.id,
             jid,
             subject,
             communityName,
+            groupType,
             incomingParticipantCount,
             incomingParticipantCountAt,
           ],
@@ -387,6 +399,7 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
           id: row.id,
           subject,
           communityName,
+          groupType,
           participantCount: incomingParticipantCount,
           participantCountAt: incomingParticipantCountAt,
         });
@@ -396,7 +409,6 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
 
       const nextSubject =
         mergeNullableText(subject, existing.subject) ?? subject;
-      const nextCommunityName = communityName;
 
       let nextParticipantCount = existing.participantCount;
       let nextParticipantCountAt = existing.participantCountAt;
@@ -416,22 +428,25 @@ export function applySyncSnapshot(snapshot: SyncSnapshot): SyncApplyResult {
 
       if (
         nextSubject !== existing.subject ||
-        nextCommunityName !== existing.communityName ||
+        communityName !== existing.communityName ||
+        groupType !== existing.groupType ||
         nextParticipantCount !== existing.participantCount ||
         nextParticipantCountAt !== existing.participantCountAt
       ) {
         db.run(
-          `UPDATE groups SET subject = ?, community_name = ?, participant_count = ?, participant_count_at = ? WHERE id = ?`,
+          `UPDATE groups SET subject = ?, community_name = ?, group_type = ?, participant_count = ?, participant_count_at = ? WHERE id = ?`,
           [
             nextSubject,
-            nextCommunityName,
+            communityName,
+            groupType,
             nextParticipantCount,
             nextParticipantCountAt,
             existing.id,
           ],
         );
         existing.subject = nextSubject;
-        existing.communityName = nextCommunityName;
+        existing.communityName = communityName;
+        existing.groupType = groupType;
         existing.participantCount = nextParticipantCount;
         existing.participantCountAt = nextParticipantCountAt;
         received.groups++;

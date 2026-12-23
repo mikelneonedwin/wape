@@ -169,6 +169,7 @@ export interface GroupHistoryItem {
   jid: string;
   subject: string;
   communityName: string | null;
+  groupType: number | null;
   lastScannedAt: number;
   ownLastScannedAt: number | null;
   otherLastScannedAt: number | null;
@@ -200,6 +201,7 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
     jid: string;
     subject: string;
     community_name: string | null;
+    group_type: number | null;
     participant_count: number | null;
     participant_count_at: number | null;
     source_type: string;
@@ -214,6 +216,7 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
          g.jid,
          g.subject,
          g.community_name,
+         g.group_type,
          g.participant_count,
          g.participant_count_at,
          s.type AS source_type,
@@ -225,11 +228,49 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
     )
     .all() as RawHistoryRow[];
 
+  // A group matches by its own name only. Tokens are never spread across a
+  // group's name and its parent community, which would surface a group that
+  // has only one of the typed words itself. Community records still match by
+  // their community name, since that name is their identity.
+  const communityJids = new Set<string>();
+  for (const row of rows) {
+    const isCommunityRow =
+      row.group_type === 1 ||
+      row.group_type === 3 ||
+      (row.group_type === null &&
+        row.community_name !== null &&
+        normalizeGroupSearchText(row.subject) ===
+          normalizeGroupSearchText(row.community_name));
+    if (isCommunityRow) {
+      communityJids.add(row.jid.toLowerCase());
+    }
+  }
   const matchingRows = rows.filter((row) =>
-    matchesGroupSearchTokens([row.subject, row.community_name], cleanQuery),
+    matchesGroupSearchTokens(
+      communityJids.has(row.jid.toLowerCase())
+        ? [row.subject, row.community_name]
+        : [row.subject],
+      cleanQuery,
+    ),
   );
 
   if (matchingRows.length === 0) return [];
+
+  // Rows are ordered oldest first, so the last non-null community wins. A
+  // group's community is kept even when the scan that matched the query has
+  // none (a later standalone scan, or a rename), because the group is still
+  // the group that came from that community.
+  const communityByJid = new Map<string, string>();
+  const groupTypeByJid = new Map<string, number>();
+  for (const row of rows) {
+    const key = row.jid.toLowerCase();
+    if (row.community_name) {
+      communityByJid.set(key, row.community_name);
+    }
+    if (row.group_type !== null) {
+      groupTypeByJid.set(key, row.group_type);
+    }
+  }
 
   const byJid = new Map<
     string,
@@ -243,7 +284,8 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
       item = {
         jid: row.jid,
         subject: row.subject,
-        communityName: row.community_name,
+        communityName: communityByJid.get(key) ?? row.community_name,
+        groupType: groupTypeByJid.get(key) ?? row.group_type,
         lastScannedAt: row.scanned_at,
         ownLastScannedAt: null,
         otherLastScannedAt: null,
@@ -260,7 +302,6 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
 
     item.jid = row.jid;
     item.subject = row.subject;
-    if (row.community_name) item.communityName = row.community_name;
     item.lastScannedAt = Math.max(item.lastScannedAt, row.scanned_at);
 
     if (row.source_type === "oneoff") {

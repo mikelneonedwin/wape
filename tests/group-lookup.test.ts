@@ -38,6 +38,7 @@ function makeHistory(
     jid: overrides.jid,
     subject: overrides.subject,
     communityName: overrides.communityName ?? null,
+    groupType: overrides.groupType ?? null,
     lastScannedAt: overrides.lastScannedAt ?? 1_700_000_000_000,
     ownLastScannedAt: overrides.ownLastScannedAt ?? 1_700_000_000_000,
     otherLastScannedAt: overrides.otherLastScannedAt ?? null,
@@ -279,6 +280,344 @@ describe("resolveGroupLookup", () => {
     expect(roomResult?.rooms).toEqual(["old-room"]);
     expect(ignoredResult?.status).toBe("left");
     expect(ignoredResult?.ignoredAt).toBe(1_650_000_000_000);
+  });
+
+  it("keeps a community known from history when the current group reads standalone", () => {
+    const results = resolveGroupLookup({
+      query: "alpha sports",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Sports",
+          jidRowId: 901,
+          jidString: "120363901@g.us",
+          communityName: null,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [
+        makeHistory({
+          jid: "120363901@g.us",
+          subject: "Alpha Sports",
+          communityName: "Alpha Community",
+        }),
+      ],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.communityName).toBe("Alpha Community");
+  });
+
+  it("prefers the current community over one only seen in history", () => {
+    const results = resolveGroupLookup({
+      query: "alpha sports",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Sports",
+          jidRowId: 902,
+          jidString: "120363902@g.us",
+          communityName: "New Alpha Community",
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [
+        makeHistory({
+          jid: "120363902@g.us",
+          subject: "Alpha Sports",
+          communityName: "Old Alpha Community",
+        }),
+      ],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results[0]?.communityName).toBe("New Alpha Community");
+  });
+
+  it("marks community root and announcement records as communities", () => {
+    const root = resolveGroupLookup({
+      query: "alpha community",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Community",
+          jidRowId: 903,
+          jidString: "120363903@g.us",
+          communityName: "Alpha Community",
+          groupType: 1,
+          isCommunityRoot: true,
+          isStandalone: false,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+    expect(root[0]?.isCommunity).toBe(true);
+    expect(root[0]?.isAnnouncement).toBe(false);
+
+    const announcement = resolveGroupLookup({
+      query: "alpha announcements",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Announcements",
+          jidRowId: 904,
+          jidString: "120363904@g.us",
+          communityName: "Alpha Community",
+          groupType: 3,
+          isAnnouncement: true,
+          isStandalone: false,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+    expect(announcement[0]?.isCommunity).toBe(true);
+    expect(announcement[0]?.subject).toBe("Alpha Community");
+  });
+
+  it("marks a community seen only in history", () => {
+    const results = resolveGroupLookup({
+      query: "alpha community",
+      currentGroups: [],
+      exitedJidRowIds: [],
+      history: [
+        makeHistory({
+          jid: "120363905@g.us",
+          subject: "Alpha Community",
+          communityName: "Alpha Community",
+          groupType: 1,
+        }),
+      ],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results[0]?.isCommunity).toBe(true);
+  });
+
+  it("collapses a matched community to one entry with the announcement count", () => {
+    const results = resolveGroupLookup({
+      query: "alpha community",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Community",
+          jidRowId: 910,
+          jidString: "120363910@g.us",
+          communityName: "Alpha Community",
+          groupType: 1,
+          isCommunityRoot: true,
+          isStandalone: false,
+          participantCount: 5,
+        }),
+        makeCurrentGroup({
+          subject: "Alpha Announcements",
+          jidRowId: 911,
+          jidString: "120363911@g.us",
+          communityName: "Alpha Community",
+          groupType: 3,
+          isAnnouncement: true,
+          isStandalone: false,
+          participantCount: 500,
+        }),
+        makeCurrentGroup({
+          subject: "Alpha Chat",
+          jidRowId: 912,
+          jidString: "120363912@g.us",
+          communityName: "Alpha Community",
+          groupType: 2,
+          isSubgroup: true,
+          isStandalone: false,
+          participantCount: 450,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.subject).toBe("Alpha Community");
+    expect(results[0]?.isCommunity).toBe(true);
+    expect(results[0]?.currentParticipantCount).toBe(500);
+  });
+
+  it("keeps a group whose own name matches when its community also matches", () => {
+    const results = resolveGroupLookup({
+      query: "alpha community",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Community",
+          jidRowId: 920,
+          jidString: "120363920@g.us",
+          communityName: "Alpha Community",
+          groupType: 1,
+          isCommunityRoot: true,
+          isStandalone: false,
+        }),
+        makeCurrentGroup({
+          subject: "Alpha Community Sports",
+          jidRowId: 921,
+          jidString: "120363921@g.us",
+          communityName: "Alpha Community",
+          groupType: 2,
+          isSubgroup: true,
+          isStandalone: false,
+        }),
+        makeCurrentGroup({
+          subject: "Alpha Community Library",
+          jidRowId: 922,
+          jidString: "120363922@g.us",
+          communityName: "Alpha Community",
+          groupType: 2,
+          isSubgroup: true,
+          isStandalone: false,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results.map((r) => r.subject)).toEqual([
+      "Alpha Community",
+      "Alpha Community Library",
+      "Alpha Community Sports",
+    ]);
+  });
+
+  it("does not expand a community match into its member groups", () => {
+    const results = resolveGroupLookup({
+      query: "alpha",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Community",
+          jidRowId: 930,
+          jidString: "120363930@g.us",
+          communityName: "Alpha Community",
+          groupType: 1,
+          isCommunityRoot: true,
+          isStandalone: false,
+        }),
+        makeCurrentGroup({
+          subject: "Unrelated Chat",
+          jidRowId: 931,
+          jidString: "120363931@g.us",
+          communityName: "Alpha Community",
+          groupType: 2,
+          isSubgroup: true,
+          isStandalone: false,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results.map((r) => r.subject)).toEqual(["Alpha Community"]);
+  });
+
+  it("does not create a community entry from member groups alone", () => {
+    const results = resolveGroupLookup({
+      query: "alpha community",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Some Alpha Chat",
+          jidRowId: 940,
+          jidString: "120363940@g.us",
+          communityName: "Alpha Community",
+          groupType: 2,
+          isSubgroup: true,
+          isStandalone: false,
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toEqual([]);
+  });
+
+  it("takes a community's count from its announcement, never its root", () => {
+    const results = resolveGroupLookup({
+      query: "alpha community",
+      currentGroups: [],
+      exitedJidRowIds: [],
+      history: [
+        makeHistory({
+          jid: "120363941@g.us",
+          subject: "Alpha Community",
+          communityName: "Alpha Community",
+          groupType: 1,
+          participantCount: 3,
+          sources: [
+            {
+              type: "primary",
+              label: "Primary Backup",
+              scannedAt: 1_700_000_000_000,
+              participantCount: 3,
+            },
+          ],
+        }),
+        makeHistory({
+          jid: "120363942@g.us",
+          subject: "ANNOUNCEMENTS",
+          communityName: "Alpha Community",
+          groupType: 3,
+          participantCount: 500,
+          sources: [
+            {
+              type: "primary",
+              label: "Primary Backup",
+              scannedAt: 1_700_000_000_001,
+              participantCount: 500,
+            },
+          ],
+        }),
+      ],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.historicalParticipantCount).toBe(500);
+    expect(results[0]?.historySources[0]?.participantCount).toBe(500);
+  });
+
+  it("gives a room-only match the community known for its JID", () => {
+    const results = resolveGroupLookup({
+      query: "old alpha tech",
+      currentGroups: [
+        makeCurrentGroup({
+          subject: "Alpha Tech",
+          jidRowId: 950,
+          jidString: "120363950@g.us",
+          communityName: "Alpha Community",
+        }),
+      ],
+      exitedJidRowIds: [],
+      history: [],
+      rooms: [
+        makeRoom({
+          id: "old-room",
+          groupIds: ["120363950@g.us"],
+          groupNames: ["Old Alpha Tech"],
+        }),
+      ],
+      ignoredGroups: noIgnored,
+    });
+
+    expect(results).toHaveLength(1);
+    expect(results[0]?.subject).toBe("Old Alpha Tech");
+    expect(results[0]?.communityName).toBe("Alpha Community");
   });
 
   it("matches regardless of typed case and extra spaces", () => {
@@ -534,6 +873,124 @@ describe("searchGroupHistory", () => {
     expect(ownSource?.recordedContactCount).toBe(2);
     expect(otherSource?.recordedContactCount).toBe(2);
     expect(otherSource?.participantCountAt).not.toBeNull();
+  });
+
+  it("keeps the last known community when a later scan records none", async () => {
+    recordScanProvenance({
+      type: "primary",
+      label: "Primary Backup",
+      groups: [
+        {
+          jid: "120363410@g.us",
+          subject: "Community Alpha",
+          communityName: "Alpha Community",
+          phones: ["08011111111"],
+          participantCount: 10,
+        },
+      ],
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    recordScanProvenance({
+      type: "oneoff",
+      label: "Alice Work Phone",
+      groups: [
+        {
+          jid: "120363410@g.us",
+          subject: "Community Alpha",
+          communityName: null,
+          phones: ["08022222222"],
+          participantCount: 12,
+        },
+      ],
+    });
+
+    const results = searchGroupHistory("community alpha");
+    expect(results).toHaveLength(1);
+    expect(results[0]?.communityName).toBe("Alpha Community");
+  });
+
+  it("keeps the community when a renamed group's matching scan has none", async () => {
+    recordScanProvenance({
+      type: "primary",
+      label: "Primary Backup",
+      groups: [
+        {
+          jid: "120363411@g.us",
+          subject: "Old Alpha",
+          communityName: "Alpha Community",
+          phones: ["08011111111"],
+        },
+      ],
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    recordScanProvenance({
+      type: "oneoff",
+      label: "Alice Work Phone",
+      groups: [
+        {
+          jid: "120363411@g.us",
+          subject: "Beta Club",
+          communityName: null,
+          phones: ["08022222222"],
+        },
+      ],
+    });
+
+    const results = searchGroupHistory("beta");
+    expect(results).toHaveLength(1);
+    expect(results[0]?.communityName).toBe("Alpha Community");
+  });
+
+  it("keeps the group type recorded for a community", () => {
+    recordScanProvenance({
+      type: "primary",
+      label: "Primary Backup",
+      groups: [
+        {
+          jid: "120363412@g.us",
+          subject: "Alpha Announcements",
+          communityName: "Alpha Community",
+          groupType: 3,
+          phones: ["08011111111"],
+        },
+      ],
+    });
+
+    const results = searchGroupHistory("alpha announcements");
+    expect(results).toHaveLength(1);
+    expect(results[0]?.groupType).toBe(3);
+  });
+
+  it("does not match a group when the typed words are split with its community", () => {
+    recordScanProvenance({
+      type: "oneoff",
+      label: "Alice Work Phone",
+      groups: [
+        {
+          jid: "120363413@g.us",
+          subject: "SCHOLARSHIPS || OPPORTUNITY UPDATES",
+          communityName: "NACOS UNIUYO CHAPTER",
+          groupType: 0,
+          phones: ["08011111111"],
+        },
+        {
+          jid: "120363414@g.us",
+          subject: "ANNOUNCEMENTS",
+          communityName: "NACOS UNIUYO CHAPTER",
+          groupType: 3,
+          phones: ["08022222222"],
+        },
+      ],
+    });
+
+    expect(searchGroupHistory("uniuyo updates")).toEqual([]);
+    expect(searchGroupHistory("opportunity updates")).toHaveLength(1);
+    // A community record still matches by its community name.
+    expect(searchGroupHistory("nacos uniuyo")).toHaveLength(1);
   });
 
   it("leaves the member count null for scans recorded before counts were stored", () => {

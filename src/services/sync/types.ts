@@ -31,6 +31,8 @@ export interface SyncGroupRecord {
   jid: string;
   subject: string;
   communityName: string | null;
+  // Optional so snapshots from older peers without the column still merge.
+  groupType?: number | null;
   participantCount?: number | null;
   participantCountAt?: number | null;
 }
