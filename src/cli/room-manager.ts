@@ -90,8 +90,8 @@ export function getLinkMatchingRoomNames(
 }
 
 /**
- * Joins a list of lines with one per line, inserting a blank line after every
- * 80 entries so large batches stay readable.
+ * Joins a list of lines with one per line, inserting two blank lines after
+ * every 80 entries so large batches stay readable.
  */
 export function joinLinesInChunks(lines: string[]): string {
   const chunkSize = 80;
@@ -99,7 +99,7 @@ export function joinLinesInChunks(lines: string[]): string {
   for (let i = 0; i < lines.length; i += chunkSize) {
     chunks.push(lines.slice(i, i + chunkSize).join("\n"));
   }
-  return chunks.join("\n\n");
+  return chunks.join("\n\n\n");
 }
 
 export function formatExtractedLinkGroups(
