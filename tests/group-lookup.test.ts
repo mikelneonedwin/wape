@@ -687,7 +687,7 @@ describe("resolveGroupLookup", () => {
     expect(results[0]?.currentParticipantCount).toBe(0);
   });
 
-  it("surfaces groups when every typed word appears in the name, in any order", () => {
+  it("matches only a contiguous phrase, not scattered words", () => {
     const current = [
       makeCurrentGroup({
         subject: "Alpha Tech Club",
@@ -701,10 +701,15 @@ describe("resolveGroupLookup", () => {
         jidString: "120363702@g.us",
         participantCount: 6,
       }),
+      makeCurrentGroup({
+        subject: "AKWA - IBOM STATE FREE CONTACTS",
+        jidRowId: 703,
+        jidString: "120363703@g.us",
+        participantCount: 267,
+      }),
     ];
 
-    // Skipped middle word and reversed word order both still match,
-    // because every typed word appears in the group name.
+    // A skipped middle word does not match, even though both words appear.
     const skippedMiddle = resolveGroupLookup({
       query: "alpha club",
       currentGroups: current,
@@ -713,8 +718,9 @@ describe("resolveGroupLookup", () => {
       rooms: noRooms,
       ignoredGroups: noIgnored,
     });
-    expect(skippedMiddle.map((r) => r.subject)).toEqual(["Alpha Tech Club"]);
+    expect(skippedMiddle).toEqual([]);
 
+    // Reversed word order does not match either.
     const reversed = resolveGroupLookup({
       query: "club tech alpha",
       currentGroups: current,
@@ -723,11 +729,21 @@ describe("resolveGroupLookup", () => {
       rooms: noRooms,
       ignoredGroups: noIgnored,
     });
-    expect(reversed.map((r) => r.subject)).toEqual(["Alpha Tech Club"]);
+    expect(reversed).toEqual([]);
 
-    // A contiguous phrase still ranks ahead of a words-only match,
-    // even when the words-only name sorts first alphabetically.
-    const phraseFirst = resolveGroupLookup({
+    // Words separated by other words do not match the phrase.
+    const separated = resolveGroupLookup({
+      query: "ibom contact",
+      currentGroups: current,
+      exitedJidRowIds: [],
+      history: [],
+      rooms: noRooms,
+      ignoredGroups: noIgnored,
+    });
+    expect(separated).toEqual([]);
+
+    // A contiguous phrase matches, and only the group containing it.
+    const phrase = resolveGroupLookup({
       query: "alpha tech",
       currentGroups: current,
       exitedJidRowIds: [],
@@ -735,10 +751,7 @@ describe("resolveGroupLookup", () => {
       rooms: noRooms,
       ignoredGroups: noIgnored,
     });
-    expect(phraseFirst.map((r) => r.subject)).toEqual([
-      "Alpha Tech Club",
-      "Alpha Beta Tech",
-    ]);
+    expect(phrase.map((r) => r.subject)).toEqual(["Alpha Tech Club"]);
 
     const missingWord = resolveGroupLookup({
       query: "alpha missing",
@@ -1057,9 +1070,10 @@ describe("searchGroupHistory", () => {
     ]);
     expect(searchOneoffGroups("ÉMILE ÄLPHA FORUM")).toHaveLength(1);
 
-    // Every typed word must appear in the name, but they need not be
-    // contiguous or in order.
-    expect(searchGroupHistory("club émile")).toHaveLength(1);
+    // The typed words must appear as one contiguous phrase, in order.
+    expect(searchGroupHistory("club émile")).toHaveLength(0);
+    expect(searchGroupHistory("émile club")).toHaveLength(0);
+    expect(searchGroupHistory("älpha club")).toHaveLength(1);
     expect(searchGroupHistory("club missingword")).toHaveLength(0);
     expect(searchOneoffGroups("forum émile")).toHaveLength(1);
   });

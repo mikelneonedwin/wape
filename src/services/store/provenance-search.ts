@@ -54,6 +54,25 @@ export function matchesGroupSearchTokens(
     .every((token) => combined.includes(token));
 }
 
+/**
+ * Phrase matching for group names: the whole typed query must appear as one
+ * contiguous run of words inside a single name text, after the same
+ * case/whitespace normalization. Word order matters and no word may be
+ * skipped, so "ibom contact" does not match "AKWA - IBOM STATE FREE
+ * CONTACTS" the way token matching would. Each text is checked on its own, so
+ * a phrase is never formed by joining a group's name to its community's.
+ * Expects an already-normalized query.
+ */
+export function matchesGroupSearchPhrase(
+  texts: (string | null | undefined)[],
+  normalizedQuery: string,
+): boolean {
+  if (!normalizedQuery) return true;
+  return texts
+    .filter((t): t is string => Boolean(t))
+    .some((t) => normalizeGroupSearchText(t).includes(normalizedQuery));
+}
+
 export function searchOneoffGroups(
   query?: string,
   options?: { limit?: number; rank?: boolean },
@@ -228,9 +247,9 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
     )
     .all() as RawHistoryRow[];
 
-  // A group matches by its own name only. Tokens are never spread across a
+  // A group matches by its own name only. A phrase is never spread across a
   // group's name and its parent community, which would surface a group that
-  // has only one of the typed words itself. Community records still match by
+  // has only part of the typed words itself. Community records still match by
   // their community name, since that name is their identity.
   const communityJids = new Set<string>();
   for (const row of rows) {
@@ -246,7 +265,7 @@ export function searchGroupHistory(query: string): GroupHistoryItem[] {
     }
   }
   const matchingRows = rows.filter((row) =>
-    matchesGroupSearchTokens(
+    matchesGroupSearchPhrase(
       communityJids.has(row.jid.toLowerCase())
         ? [row.subject, row.community_name]
         : [row.subject],

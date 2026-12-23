@@ -1,7 +1,7 @@
 import { getRoomGroupIds } from "./store/room-group-keys";
 import type { GroupSummary } from "./extractor";
 import {
-  matchesGroupSearchTokens,
+  matchesGroupSearchPhrase,
   normalizeGroupSearchText,
   type GroupHistoryItem,
   type GroupHistorySource,
@@ -84,31 +84,20 @@ function subjectMatchRank(subject: string, query: string): number {
   if (subjectLower === query) return 0;
   if (subjectLower.startsWith(query)) return 1;
   if (subjectLower.includes(query)) return 2;
-
-  const tokens = query.split(" ").filter(Boolean);
-  if (
-    tokens.length > 1 &&
-    tokens.every((token) => subjectLower.includes(token))
-  ) {
-    return 3;
-  }
-
-  if (matchesGroupSearchTokens([subject], query)) {
-    return 4;
-  }
   return 5;
 }
 
 /**
- * A group or community matches when every word typed appears in its own
- * name, in any order and not necessarily next to each other. One word is
- * therefore a plain substring search, and remembering the first and last
- * words of a long name is enough to surface it. A group is not matched
- * through its parent community: a community match is reported once, as the
- * community itself, instead of expanding into every group it contains.
+ * A group or community matches when the whole typed query appears as one
+ * contiguous phrase in its own name. Word order matters and words cannot be
+ * skipped, so "ibom contact" does not match "AKWA - IBOM STATE FREE
+ * CONTACTS". A single word is therefore a plain substring search. A group is
+ * not matched through its parent community: a community match is reported
+ * once, as the community itself, instead of expanding into every group it
+ * contains.
  */
 function matchesQuery(subject: string, query: string): boolean {
-  return matchesGroupSearchTokens([subject], query);
+  return matchesGroupSearchPhrase([subject], query);
 }
 
 function communityKey(name: string): string {
