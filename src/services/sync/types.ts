@@ -1,6 +1,7 @@
 import type { AppConfig } from "../store/config";
 
-export const SYNC_PROTOCOL_VERSION = 3;
+// v4 removed the global list flag from list records.
+export const SYNC_PROTOCOL_VERSION = 4;
 
 export interface SyncListRecord {
   name: string;

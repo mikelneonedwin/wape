@@ -385,6 +385,10 @@ function migrateLegacyDataToSqlite(db: Database): void {
       for (const file of files) {
         if (!file.endsWith(".txt")) continue;
         const listName = file.replace(/\.txt$/, "");
+        // main.txt and lock.txt held the old global lists. Leave them on disk
+        // but keep them out of the database, so a fresh database does not
+        // bring the removed main and lock lists back.
+        if (listName === "main" || listName === "lock") continue;
         db.run(
           `INSERT OR IGNORE INTO lists (name, created_at, updated_at) VALUES (?, ?, ?)`,
           [listName, now, now],

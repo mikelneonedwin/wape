@@ -3245,7 +3245,7 @@ describe("Group and Community Extractor", () => {
     expect(provenance?.rooms).toEqual(["gunner"]);
   });
 
-  it("migrates all legacy text lists, rooms, links, and ignored groups to SQLite on first run", async () => {
+  it("migrates legacy text lists and data to SQLite on first run, skipping the removed main list", async () => {
     const originalHome = process.env.WAPE_HOME;
     const migrationDir = join(tmpdir(), `test_migration_${Date.now()}`);
     mkdirSync(join(migrationDir, "lists"), { recursive: true });
@@ -3306,9 +3306,10 @@ describe("Group and Community Extractor", () => {
     const { getContactsFromList, getRooms, getSavedLinks, getIgnoredGroups } =
       await import("../src/services/wape-store");
 
+    // main.txt belonged to the removed global lists: it stays on disk but
+    // is not imported into the database.
     const mainContacts = getContactsFromList("main");
-    expect(mainContacts.size).toBe(2);
-    expect(mainContacts.has("+2348031111111")).toBe(true);
+    expect(mainContacts.size).toBe(0);
 
     const vipContacts = getContactsFromList("vip");
     expect(vipContacts.size).toBe(2);

@@ -234,13 +234,11 @@ export async function executeGroupExport(
   } else {
     const knownLists = getAllKnownLists();
     const listChoices = [
-      ...knownLists.map((l) => {
-        return {
-          name: `${pc.bold(l.name)} ${pc.yellow(`(${l.count.toLocaleString()} contacts)`)}`,
-          value: l.name,
-          description: `List: ${l.name}`,
-        };
-      }),
+      ...knownLists.map((l) => ({
+        name: `${pc.bold(l.name)} ${pc.yellow(`(${l.count.toLocaleString()} contacts)`)}`,
+        value: l.name,
+        description: `List: ${l.name}`,
+      })),
       {
         name: "Custom List (enter list name)",
         value: "__custom__",

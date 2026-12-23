@@ -106,7 +106,7 @@ Finds contacts present in all target lists, rooms, or vCard (`.vcf`) files, and 
 `wape compare` automatically maintains an order-independent record in SQLite. Any newly discovered common contacts are highlighted with a `[NEW]` badge, automatically copied to your clipboard, and recorded so they are no longer marked as new on subsequent comparisons.
 
 ```bash
-# Compare your default rooms, or every room when none are configured
+# Compare your default rooms, or every room when at least two exist
 wape compare
 
 # Compare two or more specific lists or rooms
@@ -557,6 +557,10 @@ Directory structure:
 - `wape.db`: Embedded SQLite database containing all contact indexes, list memberships, room definitions, group mappings, provenance relations, saved links, comparisons, and monitored contacts.
 - `config.json`: Global environment configuration (decryption key, backup path, and default comparison rooms).
 - `lists/`: Plain-text contact lists exported or imported by rooms and custom list commands.
+
+## 📋 Clipboard
+
+Commands that copy results, such as `compare`, `bundle` and link or chat exports, write to your system clipboard. Set `WAPE_DISABLE_CLIPBOARD=1` to skip every clipboard write, which is useful in scripts, over SSH, or on machines where another process owns the clipboard; the commands still print their output. Tests run with it set, so a test run never overwrites your clipboard.
 
 ## License
 
