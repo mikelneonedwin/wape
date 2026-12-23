@@ -3,14 +3,12 @@ import pc from "picocolors";
 import { getDatabase } from "../../db";
 import { ensureDecryptedDatabase } from "../../services/decryptor";
 import {
-  detectWhatsAppOwnerIdentity,
   fetchAllGroups,
   fetchCommunities,
   getExitedGroupJids,
   resolveRoomGroups,
   type GroupSummary,
 } from "../../services/extractor";
-import { formatPhoneNumber } from "../../services/phone";
 import { printGroupLookupResults, printGroups } from "../room-manager";
 import {
   ignoreGroupsInteractive,
@@ -30,12 +28,7 @@ import {
   resolveGroupLookup,
   type CheckedBackupKind,
 } from "../../services/group-lookup";
-import {
-  printCliError,
-  findKnownLabelForIdentity,
-  joinNameParts,
-  loadDbAndGroups,
-} from "../shared";
+import { printCliError, joinNameParts, loadDbAndGroups } from "../shared";
 import { handleOneoffGroupSearch } from "../scan-flow";
 
 /**
@@ -178,15 +171,7 @@ async function handleGroupLookup(
       );
 
       if (checkedBackupKind === "adhoc") {
-        const identity = await detectWhatsAppOwnerIdentity(db);
-        checkedBackupLabel =
-          options?.label?.trim() ||
-          findKnownLabelForIdentity(identity) ||
-          (identity.phone
-            ? formatPhoneNumber(identity.phone)
-            : identity.lid
-              ? `LID ${identity.lid}`
-              : undefined);
+        checkedBackupLabel = options?.label?.trim() || undefined;
       }
     } catch (error) {
       if (options?.backup || options?.key) throw error;

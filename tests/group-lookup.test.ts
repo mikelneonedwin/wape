@@ -48,7 +48,6 @@ function makeHistory(
       {
         type: "primary",
         label: "Primary Backup",
-        ownerPhone: null,
         scannedAt: 1_700_000_000_000,
       },
     ],
@@ -198,7 +197,6 @@ describe("resolveGroupLookup", () => {
             {
               type: "oneoff",
               label: "Alice Work Phone",
-              ownerPhone: "08099998888",
               scannedAt: 1_700_000_000_000,
             },
           ],
@@ -488,7 +486,6 @@ describe("searchGroupHistory", () => {
     recordScanProvenance({
       type: "primary",
       label: "Primary Backup",
-      ownerPhone: "08012345678",
       groups: [
         {
           jid: "120363401@g.us",
@@ -505,7 +502,6 @@ describe("searchGroupHistory", () => {
     recordScanProvenance({
       type: "oneoff",
       label: "Alice Work Phone",
-      ownerPhone: "08099998888",
       groups: [
         {
           jid: "120363401@g.us",
@@ -537,7 +533,6 @@ describe("searchGroupHistory", () => {
     expect(otherSource?.participantCount).toBe(120);
     expect(ownSource?.recordedContactCount).toBe(2);
     expect(otherSource?.recordedContactCount).toBe(2);
-    expect(otherSource?.ownerPhone).toBe("08099998888");
     expect(otherSource?.participantCountAt).not.toBeNull();
   });
 
@@ -582,7 +577,6 @@ describe("searchGroupHistory", () => {
     recordScanProvenance({
       type: "oneoff",
       label: "Alice Work Phone",
-      ownerPhone: "08099998888",
       groups: [
         {
           jid: "120363778@g.us",
@@ -622,7 +616,6 @@ describe("searchGroupHistory", () => {
       recordScanProvenance({
         type: "oneoff",
         label: "Client A",
-        ownerPhone: "08012345678",
         groups: [
           {
             jid: "120363403@g.us",
@@ -644,7 +637,6 @@ describe("searchGroupHistory", () => {
       recordScanProvenance({
         type: "oneoff",
         label: "Client A",
-        ownerPhone: "08012345678",
         groups: [
           {
             jid: "120363403@g.us",

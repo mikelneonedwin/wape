@@ -552,7 +552,6 @@ describe("Room Store and Management", () => {
     recordScanProvenance({
       type: "oneoff",
       label: "Unit Test Source Alpha",
-      ownerPhone: "08012345678",
       groups: [
         {
           jid: "120363999001@g.us",
@@ -3087,169 +3086,6 @@ describe("Group and Community Extractor", () => {
     unlinkSync(testDbPath);
   });
 
-  it("reuses a one-off label for the same owner matched by phone or by LID", async () => {
-    const { recordScanProvenance, findKnownOneoffLabel } =
-      await import("../src/services/wape-store");
-
-    const ownerPhone = "+2348090001111";
-    const ownerLid = "112233445566778";
-
-    // The owner's own primary collection never counts as a known one-off.
-    recordScanProvenance({
-      type: "primary",
-      label: "Primary Backup",
-      ownerPhone,
-      groups: [
-        {
-          jid: "120363900000@g.us",
-          subject: "Primary Fingerprint Group",
-          communityName: null,
-          phones: ["+2348090007777"],
-        },
-      ],
-    });
-    expect(findKnownOneoffLabel({ ownerPhone })).toBeNull();
-
-    recordScanProvenance({
-      type: "oneoff",
-      label: "Peter Fingerprint Test",
-      ownerPhone,
-      ownerLid,
-      groups: [
-        {
-          jid: "120363900001@g.us",
-          subject: "Peter Fingerprint Group",
-          communityName: null,
-          phones: ["+2348090007777"],
-        },
-      ],
-    });
-
-    expect(findKnownOneoffLabel({ ownerPhone })).toBe("Peter Fingerprint Test");
-    expect(findKnownOneoffLabel({ ownerLid })).toBe("Peter Fingerprint Test");
-    // A later backup after a phone number change still matches on the LID.
-    expect(
-      findKnownOneoffLabel({
-        ownerPhone: "+2348090002222",
-        ownerLid,
-      }),
-    ).toBe("Peter Fingerprint Test");
-    expect(findKnownOneoffLabel({ ownerPhone: "+2348090009999" })).toBeNull();
-    expect(findKnownOneoffLabel({})).toBeNull();
-
-    // A generic unlabeled scan recorded afterwards must not hide the label.
-    recordScanProvenance({
-      type: "oneoff",
-      label: "One-off Backup",
-      ownerPhone,
-      ownerLid,
-      groups: [
-        {
-          jid: "120363900002@g.us",
-          subject: "Peter Generic Group",
-          communityName: null,
-          phones: ["+2348090007777"],
-        },
-      ],
-    });
-    expect(findKnownOneoffLabel({ ownerPhone })).toBe("Peter Fingerprint Test");
-
-    // A backup carrying Peter's old number with an unknown LID must not
-    // resolve to Peter: numbers get recycled, LIDs stay with the account.
-    expect(
-      findKnownOneoffLabel({
-        ownerPhone,
-        ownerLid: "999000111222333",
-      }),
-    ).toBeNull();
-
-    // When phone and LID point at different people, the LID wins.
-    recordScanProvenance({
-      type: "oneoff",
-      label: "Other Fingerprint Test",
-      ownerPhone: "+2348090005555",
-      ownerLid: "667788990011223",
-      groups: [
-        {
-          jid: "120363900004@g.us",
-          subject: "Other Fingerprint Group",
-          communityName: null,
-          phones: ["+2348090007777"],
-        },
-      ],
-    });
-    expect(
-      findKnownOneoffLabel({
-        ownerPhone,
-        ownerLid: "667788990011223",
-      }),
-    ).toBe("Other Fingerprint Test");
-  });
-
-  it("backfills the owner LID onto a legacy one-off source recorded by phone only", async () => {
-    const { recordScanProvenance, findKnownOneoffLabel } =
-      await import("../src/services/wape-store");
-
-    const ownerPhone = "+2348090003333";
-    const ownerLid = "223344556677889";
-
-    // Recorded in national format, as older scans stored it verbatim. The
-    // international form detected in a later backup must still match.
-    recordScanProvenance({
-      type: "oneoff",
-      label: "Legacy Peter Fingerprint",
-      ownerPhone: "08090003333",
-      groups: [
-        {
-          jid: "120363900003@g.us",
-          subject: "Legacy Peter Group",
-          communityName: null,
-          phones: ["+2348090007777"],
-        },
-      ],
-    });
-    expect(findKnownOneoffLabel({ ownerPhone })).toBe(
-      "Legacy Peter Fingerprint",
-    );
-    expect(findKnownOneoffLabel({ ownerLid })).toBeNull();
-
-    // The next scan of the same source carries the LID the old row lacked.
-    recordScanProvenance({
-      type: "oneoff",
-      label: "Legacy Peter Fingerprint",
-      ownerPhone,
-      ownerLid,
-      groups: [
-        {
-          jid: "120363900003@g.us",
-          subject: "Legacy Peter Group",
-          communityName: null,
-          phones: ["+2348090007777"],
-        },
-      ],
-    });
-    expect(findKnownOneoffLabel({ ownerLid })).toBe("Legacy Peter Fingerprint");
-  });
-
-  it("stores the owner LID for batch room scans so later backups resolve by LID", async () => {
-    const { syncRoomsBatchToStore, findKnownOneoffLabel } =
-      await import("../src/services/wape-store");
-
-    syncRoomsBatchToStore({
-      scanType: "oneoff",
-      sourceLabel: "Batch Peter Fingerprint",
-      ownerPhone: null,
-      ownerLid: "334455667788990",
-      rooms: [],
-      provenanceGroups: [],
-    });
-
-    expect(findKnownOneoffLabel({ ownerLid: "334455667788990" })).toBe(
-      "Batch Peter Fingerprint",
-    );
-    expect(findKnownOneoffLabel({ ownerPhone: "+2348090004444" })).toBeNull();
-  });
-
   it("records and retrieves contact group provenance across multiple backups and one-offs", async () => {
     const {
       recordScanProvenance,
@@ -3273,7 +3109,6 @@ describe("Group and Community Extractor", () => {
     recordScanProvenance({
       type: "primary",
       label: "Primary Backup",
-      ownerPhone: "+2348031112222",
       groups: [
         {
           jid: "120363011111111111@g.us",
@@ -3294,7 +3129,6 @@ describe("Group and Community Extractor", () => {
     recordScanProvenance({
       type: "oneoff",
       label: "Alice Work Phone",
-      ownerPhone: "+2348039876543",
       groups: [
         {
           jid: "120363033333333333@g.us",
@@ -3322,7 +3156,6 @@ describe("Group and Community Extractor", () => {
     );
     expect(oneoffSource).toBeDefined();
     expect(oneoffSource?.sourceLabel).toBe("Alice Work Phone");
-    expect(oneoffSource?.ownerPhone).toBe("+2348039876543");
     expect(oneoffSource?.groups.length).toBe(2);
 
     expect(provenance?.lists).toContain("main");
@@ -3355,7 +3188,6 @@ describe("Group and Community Extractor", () => {
     recordScanProvenance({
       type: "primary",
       label: "Primary Backup",
-      ownerPhone: "+2348000000000",
       groups: [
         {
           jid: "120363000000000001@g.us",
@@ -3576,7 +3408,6 @@ describe("Group and Community Extractor", () => {
         {
           sourceType: "primary",
           sourceLabel: "Primary Backup",
-          ownerPhone: null,
           scannedAt: Date.now(),
         },
       ],
@@ -3594,7 +3425,6 @@ describe("Group and Community Extractor", () => {
         {
           sourceType: "primary",
           sourceLabel: "Primary Backup",
-          ownerPhone: null,
           scannedAt: Date.now(),
         },
       ],
@@ -3603,7 +3433,7 @@ describe("Group and Community Extractor", () => {
     expect(communityResult).toContain("Landlords Forum");
     expect(communityResult).toContain("Real Estate Hub");
 
-    // 3. Group with one-off source and owner phone
+    // 3. Group with one-off source
     const oneoffGroup = {
       jid: "120363033333333333@g.us",
       subject: "Tech Founders Hub",
@@ -3612,7 +3442,6 @@ describe("Group and Community Extractor", () => {
         {
           sourceType: "oneoff",
           sourceLabel: "Alice Work Phone",
-          ownerPhone: "+2348039876543",
           scannedAt: Date.now(),
         },
       ],
@@ -3621,7 +3450,6 @@ describe("Group and Community Extractor", () => {
     expect(oneoffResult).toContain("Tech Founders Hub");
     expect(oneoffResult).toContain("Tech Hub");
     expect(oneoffResult).toContain("One-off: Alice Work Phone");
-    expect(oneoffResult).toContain("0803 987 6543");
 
     // 4. Group with single room
     const singleRoomGroup = {
@@ -3678,7 +3506,6 @@ describe("Group and Community Extractor", () => {
                 {
                   sourceType: "primary",
                   sourceLabel: "Primary Backup",
-                  ownerPhone: null,
                   scannedAt: Date.now(),
                 },
               ],

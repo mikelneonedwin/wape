@@ -42,13 +42,7 @@ export function formatProvenanceGroupItem(
   );
   let extraInfo = "";
   if (oneoffSources.length > 0) {
-    const labels = oneoffSources
-      .map((source) =>
-        source.ownerPhone
-          ? `${source.sourceLabel} • Owner: ${formatPhoneNumber(source.ownerPhone)}`
-          : source.sourceLabel,
-      )
-      .join(", ");
+    const labels = oneoffSources.map((source) => source.sourceLabel).join(", ");
     extraInfo = ` ${pc.magenta(`(One-off: ${labels})`)}`;
   }
 
@@ -648,20 +642,17 @@ export function printGroupLookupResults(options: {
       const recorded = source.recordedContactCount ?? 0;
 
       if (source.type === "oneoff") {
-        const owner = source.ownerPhone
-          ? ` (owner ${formatPhoneNumber(source.ownerPhone)})`
-          : "";
         if (participantCount !== null) {
           details.push(
-            `One-off collection "${source.label}"${owner}: ${participantCount.toLocaleString()} members on ${formatLookupDate(source.participantCountAt ?? source.scannedAt)}.`,
+            `One-off collection "${source.label}": ${participantCount.toLocaleString()} members on ${formatLookupDate(source.participantCountAt ?? source.scannedAt)}.`,
           );
         } else if (recorded > 0) {
           details.push(
-            `One-off collection "${source.label}"${owner}: seen on ${formatLookupDate(source.scannedAt)}, ${recorded.toLocaleString()} Nigerian contact(s) recorded (no total member count recorded then).`,
+            `One-off collection "${source.label}": seen on ${formatLookupDate(source.scannedAt)}, ${recorded.toLocaleString()} Nigerian contact(s) recorded (no total member count recorded then).`,
           );
         } else {
           details.push(
-            `One-off collection "${source.label}"${owner}: seen on ${formatLookupDate(source.scannedAt)}.`,
+            `One-off collection "${source.label}": seen on ${formatLookupDate(source.scannedAt)}.`,
           );
         }
       } else if (participantCount !== null) {
