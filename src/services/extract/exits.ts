@@ -39,13 +39,16 @@ export function getExitedGroupJids(
   }
 
   // 2. Identify groups where chat indicates community parent roots
-  // (group_type = 1 or participation_status = 1) - these are containers, not exited chats
+  // (group_type = 1) - these are containers, not exited chats.
+  // Do not match participation_status = 1 here: on non-root chats, WhatsApp
+  // uses participation_status = 1 for groups the owner has left or been
+  // removed from.
   try {
     const communityRoots = db.$client
       .query<{ jidRowId: number }, number[]>(
         `SELECT jid_row_id as jidRowId 
          FROM chat 
-         WHERE (group_type = 1 OR participation_status = 1) 
+         WHERE group_type = 1 
            AND jid_row_id IN (${placeholders})`,
       )
       .all(...groupJidRowIds);
@@ -58,17 +61,22 @@ export function getExitedGroupJids(
 
   // 3. For any group that is NOT active (owner is not in group_participant_user):
   // Check if there is an exit indicator:
-  // a) Legacy/mock status: participation_status = 3 (when owner is absent from group_participant_user)
+  // a) participation_status = 1 on a non-root chat (WhatsApp's non-member status),
+  //    or legacy/mock status: participation_status = 3 (when owner is absent
+  //    from group_participant_user)
   try {
-    const legacyStatusRows = db.$client
+    const exitedStatusRows = db.$client
       .query<{ jidRowId: number }, number[]>(
         `SELECT jid_row_id as jidRowId 
          FROM chat 
-         WHERE participation_status = 3 
+         WHERE (
+           participation_status = 3
+           OR (participation_status = 1 AND COALESCE(group_type, 0) != 1)
+         )
            AND jid_row_id IN (${placeholders})`,
       )
       .all(...groupJidRowIds);
-    for (const r of legacyStatusRows) {
+    for (const r of exitedStatusRows) {
       if (r.jidRowId && !activeJids.has(r.jidRowId)) {
         exited.add(r.jidRowId);
       }

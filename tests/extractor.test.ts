@@ -2787,6 +2787,85 @@ describe("Group and Community Extractor", () => {
     expect(exitedSet.has(203)).toBe(true);
   });
 
+  it("detects exited non-root groups with participation_status = 1 while keeping community roots", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { drizzle } = await import("drizzle-orm/bun-sqlite");
+    const schema = await import("../src/db/schema");
+    const { getExitedGroupJids } = await import("../src/services/extractor");
+
+    const sqlite = new Database(":memory:");
+    sqlite.run(`
+      CREATE TABLE jid (_id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT NOT NULL, server TEXT NOT NULL, agent INTEGER, device INTEGER, type INTEGER, raw_string TEXT);
+      CREATE TABLE chat (_id INTEGER PRIMARY KEY AUTOINCREMENT, jid_row_id INTEGER UNIQUE, subject TEXT, group_type INTEGER, hidden INTEGER, archived INTEGER, participation_status INTEGER);
+      CREATE TABLE group_participant_user (_id INTEGER PRIMARY KEY AUTOINCREMENT, group_jid_row_id INTEGER NOT NULL, user_jid_row_id INTEGER NOT NULL, rank INTEGER, pending INTEGER, add_timestamp INTEGER);
+      CREATE TABLE message (_id INTEGER PRIMARY KEY AUTOINCREMENT, chat_row_id INTEGER NOT NULL, from_me INTEGER, text_data TEXT, timestamp INTEGER);
+      CREATE TABLE message_system (message_row_id INTEGER PRIMARY KEY, action_type INTEGER);
+    `);
+
+    // Owner is jid 1.
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server, type) VALUES (1, '2348011111111', 's.whatsapp.net', 11)`,
+    );
+    sqlite.run(
+      `INSERT INTO jid (_id, user, server) VALUES (2, '14155552671', 's.whatsapp.net')`,
+    );
+
+    // Group 301: owner is still a participant.
+    sqlite.run(
+      `INSERT INTO chat (_id, jid_row_id, subject, participation_status) VALUES (1, 301, 'Still In', 2)`,
+    );
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id) VALUES (301, 1), (301, 2)`,
+    );
+
+    // Group 302: owner absent with no explicit exit marker (e.g. linked
+    // community group where WhatsApp omits the owner row) stays unflagged.
+    sqlite.run(
+      `INSERT INTO chat (_id, jid_row_id, subject, group_type, participation_status) VALUES (2, 302, 'Linked No Owner Row', 2, NULL)`,
+    );
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id) VALUES (302, 2)`,
+    );
+
+    // Group 303: no participant rows and no exit status.
+    sqlite.run(
+      `INSERT INTO chat (_id, jid_row_id, subject, participation_status) VALUES (3, 303, 'Unknown Members', 2)`,
+    );
+
+    // Group 304: non-root group with participation_status = 1 (WhatsApp's real
+    // non-member state when removed or exited) and owner absent.
+    sqlite.run(
+      `INSERT INTO chat (_id, jid_row_id, subject, group_type, participation_status) VALUES (4, 304, 'Removed Non-Member', 0, 1)`,
+    );
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id) VALUES (304, 2)`,
+    );
+
+    // Group 305: non-root group with participation_status = 1 and empty list.
+    sqlite.run(
+      `INSERT INTO chat (_id, jid_row_id, subject, group_type, participation_status) VALUES (5, 305, 'Left Empty List', 0, 1)`,
+    );
+
+    // Group 306: community parent root (group_type = 1, participation_status = 1)
+    // is a container chat and must stay unflagged.
+    sqlite.run(
+      `INSERT INTO chat (_id, jid_row_id, subject, group_type, participation_status) VALUES (6, 306, 'Community Root', 1, 1)`,
+    );
+    sqlite.run(
+      `INSERT INTO group_participant_user (group_jid_row_id, user_jid_row_id) VALUES (306, 2)`,
+    );
+
+    const db = drizzle({ client: sqlite, schema });
+    const exitedSet = getExitedGroupJids(db, [301, 302, 303, 304, 305, 306]);
+
+    expect(exitedSet.has(301)).toBe(false);
+    expect(exitedSet.has(302)).toBe(false);
+    expect(exitedSet.has(303)).toBe(false);
+    expect(exitedSet.has(304)).toBe(true);
+    expect(exitedSet.has(305)).toBe(true);
+    expect(exitedSet.has(306)).toBe(false);
+  });
+
   it("marks groups you left or were removed from as exited in room ranks", async () => {
     const { Database } = await import("bun:sqlite");
     const { drizzle } = await import("drizzle-orm/bun-sqlite");
