@@ -85,7 +85,7 @@ wape scan -k <key> -b /path/to/backup.crypt15 -l "Work Phone"
 
 ### 2. Bundle Contacts & Group Links (`wape bundle`)
 
-Performs a general room scan of all configured rooms to update their contact lists, compares the target rooms or lists to filter down strictly to newly discovered common contacts, extracts all new WhatsApp group invite links from the backup database, prints only the new items to the terminal, and copies both together to your clipboard in a single step.
+Performs a general room scan of all configured rooms to update their contact lists, compares the target rooms or lists to filter down strictly to newly discovered common contacts, extracts all new WhatsApp group invite links from the backup database, then prints the source report for each new contact followed by the new links, without the standalone `[NEW]` phone lines, and copies that same post-scan output to your clipboard in a single step.
 
 ```bash
 # Compare specific rooms and bundle new contacts + new links

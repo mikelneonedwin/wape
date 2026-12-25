@@ -195,7 +195,7 @@ export function formatContactSourceReport(
     ReturnType<typeof import("../services/wape-store").getContactProvenance>
   >,
   normalizedPhone: string,
-  options?: { roomId?: string },
+  options?: { roomId?: string; includeClosingSeparator?: boolean },
 ): string {
   const roomFilter = options?.roomId?.trim().toLowerCase();
   if (roomFilter) {
@@ -282,7 +282,9 @@ export function formatContactSourceReport(
       lines.push(`  • ${pc.green(l)}`);
     });
   }
-  lines.push("\n" + "=".repeat(66) + "\n");
+  if (options?.includeClosingSeparator !== false) {
+    lines.push("\n" + "=".repeat(66) + "\n");
+  }
   return lines.join("\n");
 }
 

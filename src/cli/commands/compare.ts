@@ -10,6 +10,7 @@ import {
 import { getComparisonDiff } from "../../services/file-manager";
 import { formatPhoneNumber } from "../../services/phone";
 import {
+  formatContactSourceReport,
   formatExtractedLinkGroups,
   formatProvenanceGroupItem,
   printContactSourceReport,
@@ -242,12 +243,39 @@ export async function executeCompare({
   }
 }
 
+/**
+ * Removes terminal colour codes so clipboard text carries the same visible
+ * words as the printed output, without the escape sequences around them.
+ */
+export function stripAnsiCodes(text: string): string {
+  return text.replace(
+    new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*[a-zA-Z]`, "g"),
+    "",
+  );
+}
+
+/**
+ * Prints bundle results once and copies that same visible text, so what is
+ * on screen after the scan is what lands on the clipboard.
+ */
+async function printAndCopyBundleOutput(sections: string[]): Promise<boolean> {
+  if (sections.length === 0) return false;
+  const outputText = sections.join("\n\n");
+  console.log(outputText);
+  return copyToClipboard(stripAnsiCodes(outputText).trim());
+}
+
 export async function executeBundle(
   targets: { label: string; filePath: string }[],
   options?: {
     backup?: string;
     key?: string;
     label?: string;
+    // Main bundle only: print the post-scan results once, without the
+    // standalone [NEW] phone lines, and copy that same text to the clipboard.
+    // Other bundle callers keep the older separate terminal and clipboard
+    // formats.
+    matchClipboardToOutput?: boolean;
   },
 ) {
   const dbPath = await ensureDecryptedDatabase({
@@ -304,37 +332,79 @@ export async function executeBundle(
   );
   const newLinks = newLinksWithSources.map((item) => item.link);
 
-  const formattedNewContacts = newContacts.map(
-    (contact) => `${formatPhoneNumber(contact)}  [NEW]`,
-  );
-
-  for (const contact of newContacts) {
-    console.log(`${formatPhoneNumber(contact)}  ${pc.bold(pc.green("[NEW]"))}`);
-    const provenance = getContactProvenance(contact);
-    if (provenance) {
-      printContactSourceReport(provenance, contact);
-    }
-  }
-
   const formattedLinkSections = formatExtractedLinkGroups(
     newLinksWithSources,
     allRooms,
   );
 
-  if (formattedLinkSections.length > 0) {
-    if (newContacts.length > 0) {
-      console.log("");
-    }
-    console.log(formattedLinkSections.join("\n\n"));
-  }
+  let bundleOutcome: {
+    copied: boolean;
+    contactCount: number;
+    hasOutput: boolean;
+  };
 
-  const clipboardItems = [
-    ...formattedNewContacts,
-    ...(formattedLinkSections.length > 0 ? formattedLinkSections : []),
-  ];
-  let copied = false;
-  if (clipboardItems.length > 0) {
-    copied = await copyToClipboard(clipboardItems.join("\n\n"));
+  if (options?.matchClipboardToOutput) {
+    const contactReports = newContacts.flatMap((contact) => {
+      const provenance =
+        getContactProvenance(contact) ??
+        ({
+          phone: contact,
+          groups: [],
+          sources: [],
+          rooms: [],
+          lists: [],
+          totalGroupsCount: 0,
+        } satisfies NonNullable<ReturnType<typeof getContactProvenance>>);
+      const report = formatContactSourceReport(provenance, contact, {
+        includeClosingSeparator: false,
+      });
+      return report ? [report] : [];
+    });
+    const outputSections = [...contactReports, ...formattedLinkSections];
+    const copied =
+      outputSections.length > 0
+        ? await printAndCopyBundleOutput(outputSections)
+        : false;
+    bundleOutcome = {
+      copied,
+      contactCount: contactReports.length,
+      hasOutput: outputSections.length > 0,
+    };
+  } else {
+    const formattedNewContacts = newContacts.map(
+      (contact) => `${formatPhoneNumber(contact)}  [NEW]`,
+    );
+
+    for (const contact of newContacts) {
+      console.log(
+        `${formatPhoneNumber(contact)}  ${pc.bold(pc.green("[NEW]"))}`,
+      );
+      const provenance = getContactProvenance(contact);
+      if (provenance) {
+        printContactSourceReport(provenance, contact);
+      }
+    }
+
+    if (formattedLinkSections.length > 0) {
+      if (newContacts.length > 0) {
+        console.log("");
+      }
+      console.log(formattedLinkSections.join("\n\n"));
+    }
+
+    const clipboardItems = [
+      ...formattedNewContacts,
+      ...(formattedLinkSections.length > 0 ? formattedLinkSections : []),
+    ];
+    const copied =
+      clipboardItems.length > 0
+        ? await copyToClipboard(clipboardItems.join("\n\n"))
+        : false;
+    bundleOutcome = {
+      copied,
+      contactCount: newContacts.length,
+      hasOutput: clipboardItems.length > 0,
+    };
   }
 
   saveNotedComparison(filePaths, diff.currentCommon);
@@ -350,16 +420,18 @@ export async function executeBundle(
     );
   }
 
-  if (clipboardItems.length === 0) {
+  if (!bundleOutcome.hasOutput) {
     console.log(
       pc.yellow(
         "\nNo new common contacts or new WhatsApp group invite links found.\n",
       ),
     );
-  } else if (copied) {
+  } else if (bundleOutcome.copied) {
     const parts: string[] = [];
-    if (newContacts.length > 0) {
-      parts.push(`${newContacts.length.toLocaleString()} new contact(s)`);
+    if (bundleOutcome.contactCount > 0) {
+      parts.push(
+        `${bundleOutcome.contactCount.toLocaleString()} new contact(s)`,
+      );
     }
     if (newLinks.length > 0) {
       parts.push(`${newLinks.length.toLocaleString()} new group link(s)`);
@@ -424,7 +496,7 @@ export function registerCompare(program: Command): void {
   program
     .command("bundle [targets...]")
     .description(
-      "Compare rooms or lists to extract only new common contacts alongside new WhatsApp group invite links, and copy both to clipboard",
+      "Compare rooms or lists to extract only new common contacts alongside new WhatsApp group invite links, print their source reports and the links, and copy that same output to the clipboard",
     )
     .option(
       "-b, --backup <path>",
@@ -458,7 +530,12 @@ export function registerCompare(program: Command): void {
             resolvedTargets = resolveExplicitCompareTargets(targets, "bundle");
           }
 
-          await executeBundle(resolvedTargets, options);
+          await executeBundle(resolvedTargets, {
+            backup: options?.backup,
+            key: options?.key,
+            label: options?.label,
+            matchClipboardToOutput: true,
+          });
         } catch (error) {
           printCliError(error);
           process.exit(1);
